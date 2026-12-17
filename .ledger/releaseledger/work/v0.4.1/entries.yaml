@@ -1,0 +1,46 @@
+schema: releaseledger.entry-batch.v1
+operation: create
+schema_version: 1
+object_type: release_entry_batch
+release_version: v0.4.1
+git_base_ref: fa429f3ff921cd1178862f1ad91033f2e0d2da21
+git_base_sha: fa429f3ff921cd1178862f1ad91033f2e0d2da21
+git_head_ref: 18c67d0630d346aa3898afab501e9d0bc7e34b22
+git_head_sha: 18c67d0630d346aa3898afab501e9d0bc7e34b22
+git_object_format: sha1
+include_merges: nontrivial
+entries:
+  - kind: added
+    summary: ""
+    status: draft
+    source_refs:
+      - git:18c67d0630d346aa3898afab501e9d0bc7e34b22
+    paths:
+      - README.md
+      - docs/agent-workflow.md
+      - docs/cli.md
+      - docs/components.md
+      - docs/quickstart.md
+      - planledger/bundle.py
+      - planledger/cli.py
+      - planledger/cli_writes.py
+      - planledger/guardrails.py
+      - planledger/render.py
+      - planledger/storage.py
+      - skills/planledger/SKILL.md
+      - tests/test_concurrent_plan_writes.py
+      - tests/test_docs_cli_contract.py
+      - tests/test_next_action.py
+      - tests/test_plan_build.py
+      - tests/test_plan_bundle.py
+      - tests/test_plan_guardrails.py
+      - tests/test_plan_status.py
+      - tests/test_plan_versions.py
+      - tests/test_skill_files.py
+      - tests/test_write_lock.py
+    sources:
+      - git:18c67d0630d346aa3898afab501e9d0bc7e34b22
+    prs: []
+    issues: []
+    contributors:
+      - "@holgern"

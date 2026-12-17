@@ -1,0 +1,78 @@
+schema_version: 1
+object_type: commit_audit_sheet
+versioning:
+  schema_version: 1
+  revision: 3
+release_version: v0.4.1
+git_base_ref: v0.4.0
+git_base_sha: fa429f3ff921cd1178862f1ad91033f2e0d2da21
+git_head_ref: HEAD
+git_head_sha: 18c67d0630d346aa3898afab501e9d0bc7e34b22
+git_range: fa429f3ff921cd1178862f1ad91033f2e0d2da21..18c67d0630d346aa3898afab501e9d0bc7e34b22
+commit_count: 1
+rows:
+  - sha: 18c67d0630d346aa3898afab501e9d0bc7e34b22
+    source_ref: git:18c67d0630d346aa3898afab501e9d0bc7e34b22
+    short_sha: 18c67d0
+    changed_paths:
+      - README.md
+      - docs/agent-workflow.md
+      - docs/cli.md
+      - docs/components.md
+      - docs/quickstart.md
+      - planledger/bundle.py
+      - planledger/cli.py
+      - planledger/cli_writes.py
+      - planledger/guardrails.py
+      - planledger/render.py
+      - planledger/storage.py
+      - skills/planledger/SKILL.md
+      - tests/test_concurrent_plan_writes.py
+      - tests/test_docs_cli_contract.py
+      - tests/test_next_action.py
+      - tests/test_plan_build.py
+      - tests/test_plan_bundle.py
+      - tests/test_plan_guardrails.py
+      - tests/test_plan_status.py
+      - tests/test_plan_versions.py
+      - tests/test_skill_files.py
+      - tests/test_write_lock.py
+    stats:
+      files_changed: 22
+      insertions: 2688
+      deletions: 423
+    inspected: true
+    inspected_paths:
+      - README.md
+      - docs/agent-workflow.md
+      - docs/cli.md
+      - docs/components.md
+      - docs/quickstart.md
+      - planledger/bundle.py
+      - planledger/cli.py
+      - planledger/cli_writes.py
+      - planledger/guardrails.py
+      - planledger/render.py
+      - planledger/storage.py
+      - skills/planledger/SKILL.md
+      - tests/test_concurrent_plan_writes.py
+      - tests/test_docs_cli_contract.py
+      - tests/test_next_action.py
+      - tests/test_plan_build.py
+      - tests/test_plan_bundle.py
+      - tests/test_plan_guardrails.py
+      - tests/test_plan_status.py
+      - tests/test_plan_versions.py
+      - tests/test_skill_files.py
+      - tests/test_write_lock.py
+    observed_behavior:
+      Structured bundles accept YAML and require update reasons; required
+      questions can be answered by topic; handoff validation checks TODO ordering and
+      target consistency; writes use locks and version collision protection; documentation
+      describes the updated workflows.
+    public_impact: public
+    decision: accepted
+    stale: false
+    evidence_subject: "feat: seveal improvements"
+    target_entry_id: entry-0001
+    notes: ""

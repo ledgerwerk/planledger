@@ -1,0 +1,4267 @@
+ README.md                            |  52 +++-
+ docs/agent-workflow.md               |  98 ++++---
+ docs/cli.md                          |  23 +-
+ docs/components.md                   |   4 +-
+ docs/quickstart.md                   |  41 ++-
+ planledger/bundle.py                 |  37 ++-
+ planledger/cli.py                    | 353 ++++++++++++----------
+ planledger/cli_writes.py             |  85 +++++-
+ planledger/guardrails.py             | 180 ++++++++++--
+ planledger/render.py                 |  20 ++
+ planledger/storage.py                | 306 +++++++++++++++-----
+ skills/planledger/SKILL.md           | 118 ++++----
+ tests/test_concurrent_plan_writes.py | 165 +++++++++++
+ tests/test_docs_cli_contract.py      | 213 ++++++++++++++
+ tests/test_next_action.py            | 547 +++++++++++++++++++++++++++++++++--
+ tests/test_plan_build.py             |  68 +++++
+ tests/test_plan_bundle.py            | 192 ++++++++++++
+ tests/test_plan_guardrails.py        | 231 ++++++++++++++-
+ tests/test_plan_status.py            |   9 +
+ tests/test_plan_versions.py          | 108 +++++++
+ tests/test_skill_files.py            |  36 ++-
+ tests/test_write_lock.py             | 225 ++++++++++++++
+ 22 files changed, 2688 insertions(+), 423 deletions(-)
+
+diff --git a/README.md b/README.md
+index 8326425..6132860 100644
+--- a/README.md
++++ b/README.md
+@@ -68,13 +68,40 @@ planledger init
+ # Create a new independent plan. The new plan becomes active.
+ planledger plan create --title "Review storage migration" --request-file planning/review-request.md
+
+-# Populate components on the active plan (inspect repository files first)
+-planledger plan component set context --file context.md
+-planledger plan component set approach --file approach.md
+-planledger plan component set todo_items --file todos.md
+-planledger plan component set target_files --file target_files.md
+-planledger plan component set validation --file validation.md
+-planledger plan component set risks --file risks.md
++# Populate required components in one batch after repository inspection
++cat <<'YAML' | planledger plan apply --file -
++schema: planledger.structured_plan.v1
++operation: update
++plan_id: plan-0001
++reason: Populate repository-backed implementation components.
++components:
++  summary: |
++    Implement the requested change with a clear, reviewable handoff.
++  context: |
++    Record repository findings and cite the source files inspected.
++  approach: |
++    Follow existing project patterns and keep the change within the accepted scope.
++  todo_items: |
++    ### TODO-001: Implement the requested change
++
++    **Target files**
++
++    - `planledger/storage.py`
++
++    **Acceptance criteria**
++
++    - [ ] The requested behavior is implemented.
++
++    **Validation**
++
++    - `python -m pytest -q`
++  target_files: |
++    - `planledger/storage.py`
++  validation: |
++    - `python -m pytest -q`
++  risks: |
++    - Risk: scope creep. Mitigation: keep the implementation within the accepted plan.
++YAML
+
+ # Override the active plan when needed
+ planledger plan show --plan plan-0001
+@@ -314,18 +341,15 @@ planledger info --no-components       # drop per-component fill-state
+
+ ## Structured bundle workflow
+
+-Agents can create or update plans through `planledger.structured_plan.v1` bundles.
+-Use `plan apply --file - --dry-run` before large multi-component updates or when
+-the JSON is hand-written. For small targeted updates, direct `plan apply --file -`
+-is acceptable and does not require a temporary file:
++Agents can create or update plans through `planledger.structured_plan.v1` bundles in JSON or safe YAML. Update bundles require a non-empty `reason`. Prefer one batch update for initial component population, and use `--dry-run` to check a hand-written bundle before applying it.
+
+ ```bash
+ cat <<'JSON' | planledger plan apply --file - --dry-run
+-{ "schema": "planledger.structured_plan.v1", "operation": "update", "plan_id": "plan-0001", "components": { "summary": "..." } }
++{"schema": "planledger.structured_plan.v1", "operation": "update", "plan_id": "plan-0001", "reason": "Refine the executive summary.", "components": {"summary": "The review found a safe migration path."}}
+ JSON
+
+ cat <<'JSON' | planledger plan apply --file -
+-{ "schema": "planledger.structured_plan.v1", "operation": "update", "plan_id": "plan-0001", "components": { "summary": "..." } }
++{"schema": "planledger.structured_plan.v1", "operation": "update", "plan_id": "plan-0001", "reason": "Refine the executive summary.", "components": {"summary": "The review found a safe migration path."}}
+ JSON
+ ```
+
+@@ -340,7 +364,7 @@ Repository evidence...
+ MD
+
+ cat <<'JSON' | planledger plan apply --file -
+-{ "schema": "planledger.structured_plan.v1", ... }
++{"schema": "planledger.structured_plan.v1", "operation": "update", "plan_id": "plan-0001", "reason": "Record an evidence-backed summary.", "components": {"summary": "The review found a safe migration path."}}
+ JSON
+ ```
+
+diff --git a/docs/agent-workflow.md b/docs/agent-workflow.md
+index 393343d..3d51b9c 100644
+--- a/docs/agent-workflow.md
++++ b/docs/agent-workflow.md
+@@ -67,34 +67,55 @@ canonical global ref is derived and does not create task-manager integration.
+
+ ## Step 3: Populate components
+
+-Inspect the repository, collect evidence, and set each component:
++Inspect the repository and collect evidence before writing components. Initial
++population should use one structured batch update rather than multiple
++component-set writes. Planledger mutations are serialized: do not launch writes
++concurrently or chain several mutating heredocs in one shell command. Wait for
++each mutation to finish, then refresh `next-action` before deciding on another
++write.
+
+ ```bash
+-# Set components individually using stdin or files
+-cat <<'MD' | planledger plan component set plan-0001 context --stdin
+-Repository evidence...
+-MD
+-
+-# Or populate many components in one versioned update
+-cat <<'JSON' | planledger plan apply --file -
+-{
+-  "schema": "planledger.structured_plan.v1",
+-  "operation": "update",
+-  "plan_id": "plan-0001",
+-  "reason": "Populate required components.",
+-  "components": {
+-    "summary": "Ready for implementation.",
+-    "context": "Repository evidence...",
+-    "approach": "Implementation sequence...",
+-    "todo_items": "### TODO-001: ...",
+-    "target_files": "- [`src/file.py`](src/file.py)",
+-    "validation": "- `python -m pytest -q`",
+-    "risks": "- Risk: ..."
+-  }
+-}
+-JSON
++cat <<'YAML' | planledger plan apply --file -
++schema: planledger.structured_plan.v1
++operation: update
++plan_id: plan-0001
++reason: Populate repository-backed implementation components.
++components:
++  summary: |
++    Implement the requested change with a clear, reviewable handoff.
++  context: |
++    Record repository findings and source evidence.
++  approach: |
++    Choose one evidence-backed implementation path; do not leave "if needed" branches.
++  todo_items: |
++    ### TODO-001: Implement the requested behavior
++
++    **Target files**
++
++    - `src/example.py`
++    - `tests/test_example.py`
++
++    **Acceptance criteria**
++
++    - [ ] The requested behavior is implemented and regression-tested.
++
++    **Validation**
++
++    - `python -m pytest -q tests/test_example.py`
++  target_files: |
++    - `src/example.py`
++    - `tests/test_example.py`
++  validation: |
++    - `python -m pytest -q tests/test_example.py`
++  risks: |
++    - Risk: scope expansion. Mitigation: keep the change within the accepted request.
++YAML
+ ```
+
++Update bundles require a non-empty `reason`. JSON is also supported. Use
++`planledger plan component set COMPONENT --plan PLAN_ID ...` for an isolated
++single-component correction, not initial population.
++
+ ## Step 4: Build and validate
+
+ ```bash
+@@ -128,21 +149,7 @@ planledger plan export --plan plan-0001
+
+ ## Structured bundle workflow
+
+-Agents can also use the `planledger.structured_plan.v1` JSON bundle format
+-to create or update plans in one step. Use `plan apply --file - --dry-run`
+-before large multi-component updates or when the JSON is hand-written. For
+-small targeted updates, direct `plan apply --file -` is acceptable and does
+-not require a temporary file:
+-
+-```bash
+-cat <<'JSON' | planledger plan apply --file - --dry-run
+-{ "schema": "planledger.structured_plan.v1", "operation": "update", "plan_id": "plan-0001", "components": { "summary": "..." } }
+-JSON
+-
+-cat <<'JSON' | planledger plan apply --file -
+-{ "schema": "planledger.structured_plan.v1", "operation": "update", "plan_id": "plan-0001", "components": { "summary": "..." } }
+-JSON
+-```
++Structured plan bundles accept JSON or safe YAML. Every update bundle requires a non-empty `reason`; use `--dry-run` to check a hand-written bundle before applying it. Prefer one batch update for initial component population, as shown in Step 3.
+
+ ## Step 7: Optional planning interview
+
+@@ -167,9 +174,16 @@ planledger --json next-action
+ # result.prompt_profile.active == true
+ ```
+
+-Required questions are recorded as `- [ ] REQUIRED:` lines and resolved as
+-`- [x] REQUIRED:` lines in `open_questions`. `planning_workshop` is the
+-canonical feature name; `shape this feature` is only a trigger phrase.
++Required questions use `- [ ] REQUIRED(topic): ...` and must preserve the topic
++when answered. Use the first-class answer command:
++
++```bash
++planledger plan question answer --plan plan-0001 --topic scope --answer "Keep the scope minimal."
++```
++
++This records a checked `REQUIRED(scope)` answer. Use `OPTIONAL` or `DEFERRED`
++for intentionally open non-blocking questions, and checked `DECIDED` lines for
++resolved decisions. An unchecked unclassified question blocks `done`.
+
+ ## Storage and migration
+
+diff --git a/docs/cli.md b/docs/cli.md
+index a08ef30..72f5b39 100644
+--- a/docs/cli.md
++++ b/docs/cli.md
+@@ -38,7 +38,7 @@ authoritative paths and must not be reconstructed by clients.
+ ```text
+ planledger plan create --title TITLE [--request TEXT | --request-file PATH | --stdin] [--status new|in_progress]
+ planledger plan list [--status STATUS]
+-planledger plan show PLAN_ID [--component KEY] [--rendered]
++planledger plan show [PLAN_ID] [--plan PLAN_ID] [--component KEY] [--rendered]
+ planledger plan activate PLAN_ID
+ planledger plan status STATUS [PLAN_ID] [--plan PLAN_ID] --reason TEXT
+ planledger plan cancel PLAN_ID --reason TEXT
+@@ -47,10 +47,10 @@ planledger plan cancel PLAN_ID --reason TEXT
+ ## Component editing
+
+ ```text
+-planledger plan component list PLAN_ID
+-planledger plan component show PLAN_ID COMPONENT
+-planledger plan component set PLAN_ID COMPONENT (--text TEXT | --file PATH | --stdin) [--reason TEXT]
+-planledger plan component append PLAN_ID COMPONENT (--text TEXT | --file PATH | --stdin) [--reason TEXT]
++planledger plan component list [PLAN_ID] [--plan PLAN_ID]
++planledger plan component show COMPONENT [--plan PLAN_ID]
++planledger plan component set COMPONENT [--plan PLAN_ID] (--text TEXT | --file PATH | --stdin) [--reason TEXT]
++planledger plan component append COMPONENT [--plan PLAN_ID] (--text TEXT | --file PATH | --stdin) [--reason TEXT]
+ ```
+
+ ## Build, validate, and version
+@@ -63,12 +63,23 @@ planledger plan versions PLAN_ID
+ planledger plan diff PLAN_ID --from v0001 --to v0002
+ ```
+
+-Structured bundles use `planledger.structured_plan.v1`:
++Structured bundles use `planledger.structured_plan.v1`. JSON and safe YAML are
++accepted, and update bundles require a non-empty `reason`:
+
+ ```text
+ planledger plan apply --file PATH_OR_DASH [--dry-run]
+ ```
+
++```yaml
++schema: planledger.structured_plan.v1
++operation: update
++plan_id: plan-0001
++reason: Refine the executive summary.
++components:
++  summary: |
++    The review found a safe migration path.
++```
++
+ Workshop commands use the corresponding `workshop` and
+ `workshop component` subcommands. Plan selectors accept local ids such as
+ `plan-0001`, canonical refs such as `pl:plan-0001`, and file aliases.
+diff --git a/docs/components.md b/docs/components.md
+index 7481b5f..ca3f77f 100644
+--- a/docs/components.md
++++ b/docs/components.md
+@@ -27,8 +27,8 @@ Use `planledger plan component set` to replace a component, or
+ `planledger plan component append` to append content:
+
+ ```bash
+-planledger plan component set plan-0001 approach --file approach.md
+-planledger plan component append plan-0001 notes --text "Added scope note."
++planledger plan component set approach --plan plan-0001 --file approach.md
++planledger plan component append notes --plan plan-0001 --text "Added scope note."
+ ```
+
+ ## Todo item template
+diff --git a/docs/quickstart.md b/docs/quickstart.md
+index 46fd24f..8ac7188 100644
+--- a/docs/quickstart.md
++++ b/docs/quickstart.md
+@@ -15,18 +15,43 @@ planledger init --project-name "Demo" --create-external-store
+ planledger plan create --title "Add feature A" \
+     --request "Please review how we can add feature A."
+
+-# Set components from files
+-planledger plan component set plan-0001 context --file context.md
+-planledger plan component set plan-0001 approach --file approach.md
+-planledger plan component set plan-0001 todo_items --file todos.md
+-planledger plan component set plan-0001 target_files --file target_files.md
+-planledger plan component set plan-0001 validation --file validation.md
+-planledger plan component set plan-0001 risks --file risks.md
++# Populate required components in one batch after repository inspection
++cat <<'YAML' | planledger plan apply --file -
++schema: planledger.structured_plan.v1
++operation: update
++plan_id: plan-0001
++reason: Populate repository-backed implementation components.
++components:
++  summary: "Implement feature A with a reviewable handoff."
++  context: "Record repository evidence and constraints."
++  approach: "Use the existing project patterns for the smallest source-backed change."
++  todo_items: |
++    ### TODO-001: Implement feature A
++
++    **Target files**
++
++    - `src/feature.py`
++    - `tests/test_feature.py`
++
++    **Acceptance criteria**
++
++    - [ ] Feature A works and has a regression test.
++
++    **Validation**
++
++    - `python -m pytest -q tests/test_feature.py`
++  target_files: |
++    - `src/feature.py`
++    - `tests/test_feature.py`
++  validation: |
++    - `python -m pytest -q tests/test_feature.py`
++  risks: "Risk: scope expansion. Mitigation: keep the change bounded."
++YAML
+
+ # Build, validate, and complete the handoff
+ planledger plan build plan-0001
+ planledger plan validate plan-0001
+-planledger plan status plan-0001 done --reason "Ready for coding agent handoff."
++planledger plan status done --plan plan-0001 --reason "Ready for coding agent handoff."
+ ```
+
+ After `done`, the rendered Markdown artifact is stored below
+diff --git a/planledger/bundle.py b/planledger/bundle.py
+index d8ce826..6754183 100644
+--- a/planledger/bundle.py
++++ b/planledger/bundle.py
+@@ -5,6 +5,7 @@ import sys
+ from pathlib import Path
+ from typing import Any
+
++import yaml
+ from ledgercore.errors import IdFormatError
+
+ from planledger.errors import PlanledgerError
+@@ -37,17 +38,37 @@ def load_bundle(path: Path) -> dict[str, Any]:
+                 "not_found",
+                 f"Bundle file does not exist: {path}",
+             ) from exc
+-    try:
+-        loaded = json.loads(content)
+-    except json.JSONDecodeError as exc:
+-        raise PlanledgerError(
+-            "invalid_bundle",
+-            f"Bundle is not valid JSON: {exc}",
+-        ) from exc
++
++    suffix = path.suffix.lower()
++    if suffix in {".yaml", ".yml"}:
++        try:
++            loaded = yaml.safe_load(content)
++        except yaml.YAMLError as exc:
++            raise PlanledgerError(
++                "invalid_bundle",
++                f"Bundle is not valid YAML: {exc}",
++            ) from exc
++    else:
++        try:
++            loaded = json.loads(content)
++        except json.JSONDecodeError as json_exc:
++            if suffix == ".json":
++                raise PlanledgerError(
++                    "invalid_bundle",
++                    f"Bundle is not valid JSON: {json_exc}",
++                ) from json_exc
++            try:
++                loaded = yaml.safe_load(content)
++            except yaml.YAMLError as yaml_exc:
++                raise PlanledgerError(
++                    "invalid_bundle",
++                    f"Bundle is not valid JSON or YAML: {yaml_exc}",
++                ) from yaml_exc
++
+     if not isinstance(loaded, dict):
+         raise PlanledgerError(
+             "invalid_bundle",
+-            "Bundle must be a JSON object.",
++            "Bundle must be a JSON or YAML object.",
+         )
+     return loaded
+
+diff --git a/planledger/cli.py b/planledger/cli.py
+index cd8f779..9797d98 100644
+--- a/planledger/cli.py
++++ b/planledger/cli.py
+@@ -15,6 +15,7 @@ from planledger.bundle import (
+     apply_structured_workshop_bundle,
+     load_bundle,
+ )
++from planledger.cli_writes import run_project_mutation, run_workspace_mutation
+ from planledger.diagnostics import doctor
+ from planledger.errors import PlanledgerError
+ from planledger.initialization import initialize_project
+@@ -33,6 +34,7 @@ from planledger.render import build_plan, build_workshop
+ from planledger.storage import (
+     activate_plan,
+     activate_workshop,
++    answer_required_question,
+     append_component,
+     append_workshop_component,
+     component_spec,
+@@ -78,11 +80,13 @@ PLAN_OVERRIDE_HELP = "Plan id (overrides positional)"
+
+ app = typer.Typer(help="Structured versioned planning files")
+ plan_app = typer.Typer(help="Plan commands")
++question_app = typer.Typer(help="Plan question commands")
+ component_app = typer.Typer(help="Plan component commands")
+ workshop_app = typer.Typer(help="Planning workshop commands")
+ workshop_component_app = typer.Typer(help="Workshop component commands")
+ app.add_typer(plan_app, name="plan")
+ plan_app.add_typer(component_app, name="component")
++plan_app.add_typer(question_app, name="question")
+ app.add_typer(workshop_app, name="workshop")
+ migrate_app = typer.Typer(help="Inspect and apply canonical Planledger migrations")
+ app.add_typer(migrate_app, name="migrate")
+@@ -274,6 +278,30 @@ def _run_command(
+     _emit(app_ctx, command, result, message)
+
+
++def _run_workspace_command(
++    ctx: typer.Context,
++    command: str,
++    fn: Callable[[Workspace], tuple[dict[str, Any], str]],
++) -> None:
++    _run_command(
++        ctx,
++        command,
++        lambda: run_workspace_mutation(_context(ctx), command=command, fn=fn),
++    )
++
++
++def _run_project_command(
++    ctx: typer.Context,
++    command: str,
++    fn: Callable[[], tuple[dict[str, Any], str]],
++) -> None:
++    _run_command(
++        ctx,
++        command,
++        lambda: run_project_mutation(_context(ctx), command=command, fn=fn),
++    )
++
++
+ def _require_workspace(ctx: typer.Context) -> Workspace:
+     return load_workspace(_context(ctx))
+
+@@ -450,102 +478,102 @@ def storage_set(
+     target: Literal["manifest", "local"] = "local" if local_override else "manifest"
+     if not (project or local_override):
+         project = True
+-    activated = storage != "external"
+
+-    def _has_planledger_records(data_root: Path) -> bool:
+-        ignored = {"storage.yaml", ".ledger-project.toml"}
+-        return any(
+-            path.is_file() and path.name not in ignored for path in data_root.rglob("*")
+-        )
++    def run() -> tuple[dict[str, Any], str]:
++        activated = storage != "external"
+
+-    try:
+-        current_layout = load_planledger_ledger_layout(
+-            root_path, validate_storage=False
+-        )
+-        target_manifest, target_overrides = build_planledger_data_target(
+-            current_layout.loaded_project,
+-            storage=cast(Any, storage),
+-            external_root=root,
+-            target=target,
+-        )
+-        target_layout = resolve_planledger_target_layout(
+-            current_layout.loaded_project, target_manifest, target_overrides
+-        )
+-        current_mount = current_layout.resolved_layout.mounts.get("data")
+-        target_mount = target_layout.mounts.get("data")
+-        if current_mount is not None and target_mount is not None:
+-            source_root = current_mount.path.resolve(strict=False)
+-            target_root = target_mount.path.resolve(strict=False)
++        def _has_planledger_records(data_root: Path) -> bool:
++            ignored = {"storage.yaml", ".ledger-project.toml"}
++            return any(
++                path.is_file() and path.name not in ignored
++                for path in data_root.rglob("*")
++            )
++
++        try:
++            current_layout = load_planledger_ledger_layout(
++                root_path, validate_storage=False
++            )
++            target_manifest, target_overrides = build_planledger_data_target(
++                current_layout.loaded_project,
++                storage=cast(Any, storage),
++                external_root=root,
++                target=target,
++            )
++            target_layout = resolve_planledger_target_layout(
++                current_layout.loaded_project, target_manifest, target_overrides
++            )
++            current_mount = current_layout.resolved_layout.mounts.get("data")
++            target_mount = target_layout.mounts.get("data")
++            if current_mount is not None and target_mount is not None:
++                source_root = current_mount.path.resolve(strict=False)
++                target_root = target_mount.path.resolve(strict=False)
++                if (
++                    source_root != target_root
++                    and source_root.is_dir()
++                    and _has_planledger_records(source_root)
++                ):
++                    raise PlanledgerError(
++                        "PLANLEDGER_STORAGE_MIGRATION_REQUIRED",
++                        "Cannot redirect populated Planledger storage with storage set.",
++                        remediation=[
++                            "Run: planledger migrate",
++                            "Run: planledger migrate apply",
++                        ],
++                    )
++        except PlanledgerError as exc:
+             if (
+-                source_root != target_root
+-                and source_root.is_dir()
+-                and _has_planledger_records(source_root)
++                exc.code != "PLANLEDGER_LEDGER_SCHEMA_MIGRATION_REQUIRED"
++                and exc.code
++                not in {
++                    "PLANLEDGER_REGISTRATION_MISSING",
++                    "PLANLEDGER_LEDGER_PROJECT_INVALID",
++                    "PLANLEDGER_LEDGER_TOML_INVALID",
++                }
+             ):
+-                raise PlanledgerError(
+-                    "PLANLEDGER_STORAGE_MIGRATION_REQUIRED",
+-                    "Cannot redirect populated Planledger storage with storage set.",
+-                    remediation=[
+-                        "Run: planledger migrate",
+-                        "Run: planledger migrate apply",
+-                    ],
++                return (
++                    {"ok": False, "error": exc.to_dict()},
++                    f"Storage set failed: {exc.code}",
+                 )
+-    except PlanledgerError as exc:
+-        if exc.code == "PLANLEDGER_LEDGER_SCHEMA_MIGRATION_REQUIRED" or exc.code in {
+-            "PLANLEDGER_REGISTRATION_MISSING",
+-            "PLANLEDGER_LEDGER_PROJECT_INVALID",
+-            "PLANLEDGER_LEDGER_TOML_INVALID",
+-        }:
+-            pass
+-        else:
+-            result = {"ok": False, "error": exc.to_dict()}
+-            error_code = exc.code
+-            _run_command(
+-                ctx,
+-                "storage.set",
+-                lambda: (result, f"Storage set failed: {error_code}"),
+-            )
+-            return
+-    try:
+-        if storage == "external":
+-            if root is None:
+-                raise PlanledgerError(
+-                    "PLANLEDGER_STORAGE_TARGET_INVALID",
+-                    "External storage requires --root.",
++
++        try:
++            if storage == "external":
++                if root is None:
++                    raise PlanledgerError(
++                        "PLANLEDGER_STORAGE_TARGET_INVALID",
++                        "External storage requires --root.",
++                    )
++                resolved_root = resolve_planledger_external_root(
++                    root,
++                    project_root=root_path,
+                 )
+-            resolved_root = resolve_planledger_external_root(
+-                root,
+-                project_root=root_path,
++                if resolved_root.exists() and any(resolved_root.iterdir()):
++                    validate_planledger_external_store(resolved_root, allow_legacy=True)
++                    activated = True
++            set_planledger_data_target(
++                root_path,
++                storage=storage,  # type: ignore[arg-type]
++                external_root=root,
++                target=target,
+             )
+-            if resolved_root.exists() and any(resolved_root.iterdir()):
+-                validate_planledger_external_store(resolved_root, allow_legacy=True)
+-                activated = True
+-        set_planledger_data_target(
+-            root_path,
+-            storage=storage,  # type: ignore[arg-type]
+-            external_root=root,
+-            target=target,
+-        )
+-    except PlanledgerError as exc:
+-        result = {"ok": False, "error": exc.to_dict()}
+-        error_code = exc.code
+-        _run_command(
+-            ctx,
+-            "storage.set",
+-            lambda: (result, f"Storage set failed: {error_code}"),
+-        )
+-        return
+-    result = {
+-        "ok": True,
+-        "storage": storage,
+-        "target": target,
+-        "root": root,
+-        "activated": activated,
+-        "configuration_updated": True,
+-    }
+-    if not activated:
+-        result["next_command"] = "planledger init --create-external-store"
+-    message = f"Planledger storage set: {storage} ({target})."
+-    _run_command(ctx, "storage.set", lambda: (result, message))
++        except PlanledgerError as exc:
++            return (
++                {"ok": False, "error": exc.to_dict()},
++                f"Storage set failed: {exc.code}",
++            )
++
++        result: dict[str, Any] = {
++            "ok": True,
++            "storage": storage,
++            "target": target,
++            "root": root,
++            "activated": activated,
++            "configuration_updated": True,
++        }
++        if not activated:
++            result["next_command"] = "planledger init --create-external-store"
++        return result, f"Planledger storage set: {storage} ({target})."
++
++    _run_project_command(ctx, "storage.set", run)
+
+
+ @storage_app.command("clear-override")
+@@ -553,22 +581,19 @@ def storage_clear_override(ctx: typer.Context) -> None:
+     """Clear the local override for Planledger data storage."""
+     from planledger.ledgercore_backend import clear_planledger_data_override
+
+-    app_ctx = _context(ctx)
+-    root_path = workspace_root_from_context(app_ctx)
+-    try:
+-        clear_planledger_data_override(root_path)
+-    except PlanledgerError as exc:
+-        result = {"ok": False, "error": exc.to_dict()}
+-        error_code = exc.code
+-        _run_command(
+-            ctx,
+-            "storage.clear_override",
+-            lambda: (result, f"Clear override failed: {error_code}"),
+-        )
+-        return
+-    result = {"ok": True}
+-    message = "Planledger local storage override cleared."
+-    _run_command(ctx, "storage.clear_override", lambda: (result, message))
++    root_path = workspace_root_from_context(_context(ctx))
++
++    def run() -> tuple[dict[str, Any], str]:
++        try:
++            clear_planledger_data_override(root_path)
++        except PlanledgerError as exc:
++            return (
++                {"ok": False, "error": exc.to_dict()},
++                f"Clear override failed: {exc.code}",
++            )
++        return {"ok": True}, "Planledger local storage override cleared."
++
++    _run_project_command(ctx, "storage.clear_override", run)
+
+
+ @storage_app.command("migration-status")
+@@ -1306,8 +1331,7 @@ def plan_create(
+         False, "--no-workshop-status-update", help="Do not mark source workshop planned"
+     ),
+ ) -> None:
+-    def run() -> tuple[dict[str, Any], str]:
+-        workspace = _require_workspace(ctx)
++    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
+         if from_workshop is not None:
+             created, workshop = create_plan_from_workshop(
+                 workspace,
+@@ -1339,7 +1363,7 @@ def plan_create(
+         built = build_plan(workspace, created.plan_id)
+         return built, _summary_message(built, "Created")
+
+-    _run_command(ctx, "plan.create", run)
++    _run_workspace_command(ctx, "plan.create", run)
+
+
+ @plan_app.command("list")
+@@ -1372,14 +1396,13 @@ def plan_activate(
+     ctx: typer.Context,
+     plan_id: str = typer.Argument(..., help="Plan id to activate"),
+ ) -> None:
+-    def run() -> tuple[dict[str, Any], str]:
+-        workspace = _require_workspace(ctx)
++    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
+         resolved = resolve_plan_id(workspace, positional=plan_id)
+         plan = activate_plan(workspace, resolved)
+         result = plan_to_dict(plan, ledger_code=workspace.ledger_code)
+         return result, f"Activated {resolved} ({plan.title})."
+
+-    _run_command(ctx, "plan.activate", run)
++    _run_workspace_command(ctx, "plan.activate", run)
+
+
+ @plan_app.command("show")
+@@ -1499,15 +1522,30 @@ def plan_status_command(
+     plan_opt: str | None = typer.Option(None, "--plan", help=PLAN_OVERRIDE_HELP),
+     reason: str = typer.Option(..., "--reason", help="Reason for the status change"),
+ ) -> None:
+-    def run() -> tuple[dict[str, Any], str]:
+-        workspace = _require_workspace(ctx)
++    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
+         parsed_plan, parsed_status = _parse_plan_status_args(args, plan_opt=plan_opt)
+         resolved = resolve_plan_id(workspace, explicit=parsed_plan, positional=None)
+         updated = set_plan_status(workspace, resolved, parsed_status, reason)
+         built = build_plan(workspace, updated.plan_id)
+         return built, _summary_message(built, "Updated")
+
+-    _run_command(ctx, "plan.status", run)
++    _run_workspace_command(ctx, "plan.status", run)
++
++
++@question_app.command("answer")
++def plan_question_answer(
++    ctx: typer.Context,
++    plan: str = typer.Option(..., "--plan", help=PLAN_OVERRIDE_HELP),
++    topic: str = typer.Option(..., "--topic", help="Required-question topic"),
++    answer: str = typer.Option(..., "--answer", help="Answer to persist"),
++) -> None:
++    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
++        resolved = resolve_plan_id(workspace, explicit=plan)
++        updated = answer_required_question(workspace, resolved, topic, answer)
++        built = build_plan(workspace, updated.plan_id)
++        return built, _summary_message(built, "Answered")
++
++    _run_workspace_command(ctx, "plan.question.answer", run)
+
+
+ @plan_app.command("cancel")
+@@ -1517,14 +1555,13 @@ def plan_cancel(
+     plan_opt: str | None = typer.Option(None, "--plan", help=PLAN_OVERRIDE_HELP),
+     reason: str = typer.Option(..., "--reason", help="Cancellation reason"),
+ ) -> None:
+-    def run() -> tuple[dict[str, Any], str]:
+-        workspace = _require_workspace(ctx)
++    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
+         resolved = resolve_plan_id(workspace, explicit=plan_opt, positional=plan_id)
+         updated = set_plan_status(workspace, resolved, "cancelled", reason)
+         built = build_plan(workspace, updated.plan_id)
+         return built, _summary_message(built, "Cancelled")
+
+-    _run_command(ctx, "plan.cancel", run)
++    _run_workspace_command(ctx, "plan.cancel", run)
+
+
+ @component_app.command("list")
+@@ -1609,8 +1646,7 @@ def plan_component_set(
+         help="Override cancelled plan protection",
+     ),
+ ) -> None:
+-    def run() -> tuple[dict[str, Any], str]:
+-        workspace = _require_workspace(ctx)
++    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
+         resolved = resolve_plan_id(workspace, explicit=plan_opt)
+         content = read_input_text(text, file, stdin=stdin)
+         updated = set_component(
+@@ -1624,7 +1660,7 @@ def plan_component_set(
+         built = build_plan(workspace, updated.plan_id)
+         return built, _summary_message(built, "Updated")
+
+-    _run_command(ctx, "plan.component.set", run)
++    _run_workspace_command(ctx, "plan.component.set", run)
+
+
+ @component_app.command("append")
+@@ -1650,8 +1686,7 @@ def plan_component_append(
+         help="Override cancelled plan protection",
+     ),
+ ) -> None:
+-    def run() -> tuple[dict[str, Any], str]:
+-        workspace = _require_workspace(ctx)
++    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
+         resolved = resolve_plan_id(workspace, explicit=plan_opt)
+         content = read_input_text(text, file, stdin=stdin)
+         updated = append_component(
+@@ -1665,7 +1700,7 @@ def plan_component_append(
+         built = build_plan(workspace, updated.plan_id)
+         return built, _summary_message(built, "Updated")
+
+-    _run_command(ctx, "plan.component.append", run)
++    _run_workspace_command(ctx, "plan.component.append", run)
+
+
+ @plan_app.command("build")
+@@ -1691,8 +1726,7 @@ def plan_build(
+         help="Include Planledger change history in the rendered handoff",
+     ),
+ ) -> None:
+-    def run() -> tuple[dict[str, Any], str]:
+-        workspace = _require_workspace(ctx)
++    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
+         resolved = resolve_plan_id(workspace, explicit=plan_opt, positional=plan_id)
+         built = build_plan(
+             workspace,
+@@ -1707,7 +1741,7 @@ def plan_build(
+         )
+         return built, message
+
+-    _run_command(ctx, "plan.build", run)
++    _run_workspace_command(ctx, "plan.build", run)
+
+
+ @plan_app.command("export")
+@@ -1736,8 +1770,7 @@ def plan_export(
+         help="Include Planledger change history in the rendered handoff",
+     ),
+ ) -> None:
+-    def run() -> tuple[dict[str, Any], str]:
+-        workspace = _require_workspace(ctx)
++    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
+         resolved = resolve_plan_id(workspace, explicit=plan_opt, positional=plan_id)
+         output_path = out or Path(f"{resolved}.md")
+         if not output_path.is_absolute():
+@@ -1752,7 +1785,7 @@ def plan_export(
+         )
+         return built, f"Exported {resolved} -> {built['output_path']}"
+
+-    _run_command(ctx, "plan.export", run)
++    _run_workspace_command(ctx, "plan.export", run)
+
+
+ @plan_app.command("validate")
+@@ -1825,8 +1858,7 @@ def plan_apply(
+     file: Path = typer.Option(..., "--file", help="Structured plan bundle file"),
+     dry_run: bool = typer.Option(False, "--dry-run", help="Validate without writing"),
+ ) -> None:
+-    def run() -> tuple[dict[str, Any], str]:
+-        workspace = _require_workspace(ctx)
++    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
+         bundle = load_bundle(file)
+         result = apply_structured_plan_bundle(workspace, bundle, dry_run=dry_run)
+         if dry_run:
+@@ -1835,7 +1867,10 @@ def plan_apply(
+         assert isinstance(plan, dict)
+         return result, _summary_message(plan, "Applied")
+
+-    _run_command(ctx, "plan.apply", run)
++    if dry_run:
++        _run_command(ctx, "plan.apply", lambda: run(_require_workspace(ctx)))
++    else:
++        _run_workspace_command(ctx, "plan.apply", run)
+
+
+ @app.command("next-action")
+@@ -1897,8 +1932,7 @@ def workshop_create(
+     request_stdin: bool = typer.Option(False, "--stdin"),
+     status: str = typer.Option("new", "--status"),
+ ) -> None:
+-    def run() -> tuple[dict[str, Any], str]:
+-        workspace = _require_workspace(ctx)
++    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
+         text = read_input_text(
+             request,
+             request_file,
+@@ -1911,7 +1945,7 @@ def workshop_create(
+         built = build_workshop(workspace, created.workshop_id)
+         return built, _summary_workshop_message(built, "Created")
+
+-    _run_command(ctx, "workshop.create", run)
++    _run_workspace_command(ctx, "workshop.create", run)
+
+
+ @workshop_app.command("list")
+@@ -1936,13 +1970,12 @@ def workshop_list(
+
+ @workshop_app.command("activate")
+ def workshop_activate(ctx: typer.Context, workshop_id: str) -> None:
+-    def run() -> tuple[dict[str, Any], str]:
+-        workspace = _require_workspace(ctx)
++    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
+         w = activate_workshop(workspace, workshop_id)
+         payload = workshop_to_dict(w, ledger_code=workspace.ledger_code)
+         return payload, f"Activated {w.workshop_id}"
+
+-    _run_command(ctx, "workshop.activate", run)
++    _run_workspace_command(ctx, "workshop.activate", run)
+
+
+ @workshop_app.command("show")
+@@ -1967,7 +2000,11 @@ def workshop_show(
+         if rendered:
+             path = latest_rendered_workshop_path(w)
+             if not path.exists():
+-                build_workshop(workspace, w.workshop_id)
++                raise PlanledgerError(
++                    "not_found",
++                    f"No rendered artifact exists for {wid}.",
++                    remediation=[f"Run: planledger workshop build --workshop {wid}"],
++                )
+             content = path.read_text(encoding="utf-8")
+             return {
+                 "workshop_id": w.workshop_id,
+@@ -1992,14 +2029,13 @@ def workshop_status(
+     reason: str = typer.Option(..., "--reason"),
+     force: bool = typer.Option(False, "--force"),
+ ) -> None:
+-    def run() -> tuple[dict[str, Any], str]:
+-        workspace = _require_workspace(ctx)
++    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
+         wid = resolve_workshop_id(workspace, workshop, positional)
+         updated = set_workshop_status(workspace, wid, status, reason, force=force)
+         built = build_workshop(workspace, updated.workshop_id)
+         return built, _summary_workshop_message(built, "Updated")
+
+-    _run_command(ctx, "workshop.status", run)
++    _run_workspace_command(ctx, "workshop.status", run)
+
+
+ @workshop_app.command("cancel")
+@@ -2009,14 +2045,13 @@ def workshop_cancel(
+     workshop: str | None = typer.Option(None, "--workshop"),
+     reason: str = typer.Option(..., "--reason"),
+ ) -> None:
+-    def run() -> tuple[dict[str, Any], str]:
+-        workspace = _require_workspace(ctx)
++    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
+         wid = resolve_workshop_id(workspace, workshop, positional)
+         updated = set_workshop_status(workspace, wid, "cancelled", reason)
+         payload = workshop_to_dict(updated, ledger_code=workspace.ledger_code)
+         return payload, f"Cancelled {wid}"
+
+-    _run_command(ctx, "workshop.cancel", run)
++    _run_workspace_command(ctx, "workshop.cancel", run)
+
+
+ @workshop_app.command("validate")
+@@ -2049,15 +2084,14 @@ def workshop_build(
+     print_output: bool = typer.Option(False, "--print"),
+     include_empty: bool = typer.Option(False, "--include-empty"),
+ ) -> None:
+-    def run() -> tuple[dict[str, Any], str]:
+-        workspace = _require_workspace(ctx)
++    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
+         wid = resolve_workshop_id(workspace, workshop, positional)
+         built = build_workshop(workspace, wid, out=out, include_empty=include_empty)
+         return built, built["markdown"] if print_output else _summary_workshop_message(
+             built, "Built"
+         )
+
+-    _run_command(ctx, "workshop.build", run)
++    _run_workspace_command(ctx, "workshop.build", run)
+
+
+ @workshop_app.command("export")
+@@ -2068,14 +2102,13 @@ def workshop_export(
+     out: Path | None = typer.Option(None, "--out"),
+     include_empty: bool = typer.Option(False, "--include-empty"),
+ ) -> None:
+-    def run() -> tuple[dict[str, Any], str]:
+-        workspace = _require_workspace(ctx)
++    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
+         wid = resolve_workshop_id(workspace, workshop, positional)
+         target = out or (workspace.root / f"{wid}.md")
+         built = build_workshop(workspace, wid, out=target, include_empty=include_empty)
+         return built, f"Exported {wid} -> {target}"
+
+-    _run_command(ctx, "workshop.export", run)
++    _run_workspace_command(ctx, "workshop.export", run)
+
+
+ @workshop_app.command("versions")
+@@ -2160,8 +2193,7 @@ def workshop_component_set(
+     reason: str | None = typer.Option(None, "--reason"),
+     force: bool = typer.Option(False, "--force"),
+ ) -> None:
+-    def run() -> tuple[dict[str, Any], str]:
+-        workspace = _require_workspace(ctx)
++    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
+         wid = resolve_workshop_id(workspace, workshop)
+         content = read_input_text(text, file, stdin=stdin)
+         updated = set_workshop_component(
+@@ -2170,7 +2202,7 @@ def workshop_component_set(
+         built = build_workshop(workspace, updated.workshop_id)
+         return built, _summary_workshop_message(built, "Updated")
+
+-    _run_command(ctx, "workshop.component.set", run)
++    _run_workspace_command(ctx, "workshop.component.set", run)
+
+
+ @workshop_component_app.command("append")
+@@ -2184,8 +2216,7 @@ def workshop_component_append(
+     reason: str | None = typer.Option(None, "--reason"),
+     force: bool = typer.Option(False, "--force"),
+ ) -> None:
+-    def run() -> tuple[dict[str, Any], str]:
+-        workspace = _require_workspace(ctx)
++    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
+         wid = resolve_workshop_id(workspace, workshop)
+         content = read_input_text(text, file, stdin=stdin)
+         updated = append_workshop_component(
+@@ -2194,7 +2225,7 @@ def workshop_component_append(
+         built = build_workshop(workspace, updated.workshop_id)
+         return built, _summary_workshop_message(built, "Updated")
+
+-    _run_command(ctx, "workshop.component.append", run)
++    _run_workspace_command(ctx, "workshop.component.append", run)
+
+
+ @workshop_app.command("apply")
+@@ -2203,10 +2234,12 @@ def workshop_apply(
+     file: Path = typer.Option(..., "--file"),
+     dry_run: bool = typer.Option(False, "--dry-run"),
+ ) -> None:
+-    def run() -> tuple[dict[str, Any], str]:
+-        workspace = _require_workspace(ctx)
++    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
+         bundle = load_bundle(file)
+         result = apply_structured_workshop_bundle(workspace, bundle, dry_run=dry_run)
+         return result, json.dumps(result, indent=2, default=str)
+
+-    _run_command(ctx, "workshop.apply", run)
++    if dry_run:
++        _run_command(ctx, "workshop.apply", lambda: run(_require_workspace(ctx)))
++    else:
++        _run_workspace_command(ctx, "workshop.apply", run)
+diff --git a/planledger/cli_writes.py b/planledger/cli_writes.py
+index 44708cc..03976af 100644
+--- a/planledger/cli_writes.py
++++ b/planledger/cli_writes.py
+@@ -10,13 +10,22 @@ mutation begins and the lock releases on exit.
+
+ from __future__ import annotations
+
+-from collections.abc import Iterator
++from collections.abc import Callable, Iterator
+ from contextlib import contextmanager
+ from pathlib import Path
++from typing import TypeVar
+
+ from planledger.errors import PlanledgerError
++from planledger.models import AppContext
++from planledger.project_context import Workspace
++from planledger.storage import (
++    load_workspace,
++    workspace_root_from_context,
++)
+ from planledger.write_lock import acquire_planledger_write_lock
+
++T = TypeVar("T")
++
+
+ @contextmanager
+ def with_planledger_write_lock(
+@@ -36,6 +45,73 @@ def with_planledger_write_lock(
+         yield
+
+
++def _run_locked_mutation(
++    project_root: Path,
++    *,
++    command: str,
++    project_uuid: str,
++    fn: Callable[[], T],
++) -> T:
++    try:
++        with with_planledger_write_lock(
++            project_root, command=command, project_uuid=project_uuid
++        ):
++            return fn()
++    except PlanledgerError as exc:
++        if exc.code != "PLANLEDGER_STORAGE_MIGRATION_ACTIVE_WRITER":
++            raise
++        raise PlanledgerError(
++            "PLANLEDGER_ACTIVE_WRITER",
++            "Another Planledger writer is active.",
++            remediation=["Wait for the active writer to finish and retry."],
++            details=exc.details,
++        ) from exc
++
++
++def run_workspace_mutation(
++    app_ctx: AppContext,
++    *,
++    command: str,
++    fn: Callable[[Workspace], T],
++) -> T:
++    """Run a mutation with a freshly resolved workspace under the write lock.
++
++    Resolve the project identity first so the lock can be attributed, then
++    reload the workspace after acquiring the lock and pass that instance to
++    the mutation body.
++    """
++    initial_workspace = load_workspace(app_ctx)
++    return _run_locked_mutation(
++        initial_workspace.project_root,
++        command=command,
++        project_uuid=initial_workspace.project_uuid,
++        fn=lambda: fn(load_workspace(app_ctx)),
++    )
++
++
++def run_project_mutation(
++    app_ctx: AppContext,
++    *,
++    command: str,
++    fn: Callable[[], T],
++) -> T:
++    """Run a project-configuration mutation under the write lock."""
++    project_root = workspace_root_from_context(app_ctx)
++    try:
++        workspace = load_workspace(app_ctx)
++    except PlanledgerError:
++        project_uuid = "pending"
++    else:
++        project_root = workspace.project_root
++        project_uuid = workspace.project_uuid
++    return _run_locked_mutation(
++        project_root,
++        command=command,
++        project_uuid=project_uuid,
++        fn=fn,
++    )
++
++
+ def require_quiescent(project_root: Path) -> None:
+     """Reject mutating flows when another live writer holds the lock.
+
+@@ -55,4 +131,9 @@ def require_quiescent(project_root: Path) -> None:
+         ) from exc
+
+
+-__all__ = ["require_quiescent", "with_planledger_write_lock"]
++__all__ = [
++    "require_quiescent",
++    "run_project_mutation",
++    "run_workspace_mutation",
++    "with_planledger_write_lock",
++]
+diff --git a/planledger/guardrails.py b/planledger/guardrails.py
+index 35b7c69..569ad74 100644
+--- a/planledger/guardrails.py
++++ b/planledger/guardrails.py
+@@ -6,12 +6,14 @@ import re
+ PLACEHOLDER_RE = re.compile(
+     r"(?im)^\s*(?:TBD|TODO:|FIXME|N/A|NONE|UNKNOWN|<[^>]+>)\s*$"
+ )
+-TODO_HEADING_RE = re.compile(r"(?im)^###\s+TODO-\d+")
++TODO_HEADING_RE = re.compile(r"(?im)^###\s+TODO-(?P<id>\d+)\b")
+ CHECKBOX_ITEM_RE = re.compile(r"(?im)^[-*]\s+\[[ xX]\]")
+-SECTION_RE_TEMPLATE = r"(?ims){heading}.*?(?=^###\s+TODO-\d+|\Z)"
+-FILE_REF_RE = re.compile(
+-    r"(?m)(?:\[[^\]]+\]\((?!https?://)[^)]+\)|`[A-Za-z0-9_./-]+\.[A-Za-z0-9]+`)"
++MARKDOWN_FILE_LINK_RE = re.compile(r"\[[^\]]+\]\((?!https?://)(?P<path>[^)]+)\)")
++BACKTICK_FILE_PATH_RE = re.compile(r"`(?P<path>[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`")
++TARGET_FILES_HEADING_RE = re.compile(
++    r"(?im)^\s*(?:\*\*Target files\*\*|#{1,6}\s+Target files)\s*$"
+ )
++TODO_SECTION_HEADING_RE = re.compile(r"(?im)^\s*(?:\*\*[^*\n]+\*\*|#{1,6}\s+.+?)\s*$")
+ COMMAND_RE = re.compile(
+     r"(?im)(?:`(?:python|pytest|ruff|mypy)\s+[^`]+`|"
+     r"`planledger(?:\s+[^`]+)?`|"
+@@ -25,6 +27,14 @@ RESOLVED_REQUIRED_QUESTION_RE = re.compile(
+     r"(?im)^[-*]\s+\[[xX]\]\s+REQUIRED(?:\([a-z0-9_-]+\))?:"
+ )
+
++QUESTION_CHECKBOX_RE = re.compile(
++    r"(?im)^[-*]\s+\[(?P<checked>[ xX])\]\s+(?P<body>.+?)\s*$"
++)
++QUESTION_CLASSIFICATION_RE = re.compile(
++    r"(?i)^(?P<classification>REQUIRED(?:\([a-z0-9_-]+\))?|OPTIONAL|DEFERRED|DECIDED):"
++    r"\s*\S.*$"
++)
++
+
+ def resolved_required_question_topics(text: str) -> set[str]:
+     """Return the set of topics from resolved ``- [x] REQUIRED(topic):`` lines.
+@@ -41,6 +51,42 @@ def resolved_required_question_topics(text: str) -> set[str]:
+     return topics
+
+
++RESOLVED_REQUIRED_LINE_RE = re.compile(
++    r"(?im)^[-*]\s+\[[xX]\]\s+REQUIRED(?:\((?P<topic>[a-z0-9_-]+)\))?:\s*(?P<body>.+?)\s*$"
++)
++
++
++def infer_untagged_resolved_required_question_topics(
++    text: str,
++    topic_questions: dict[str, str],
++    *,
++    resolved_topics: set[str] | None = None,
++) -> set[str]:
++    """Infer legacy answer topics only from one exact configured question match."""
++    known_resolved = {topic.lower() for topic in resolved_topics or set()}
++    inferred: set[str] = set()
++    answer_suffix = re.compile(
++        r"^(?P<question>.+?)\s+Answer:\s*(?P<answer>\S.*)$", re.IGNORECASE
++    )
++    for match in RESOLVED_REQUIRED_LINE_RE.finditer(text or ""):
++        if match.group("topic") is not None:
++            continue
++        answered = answer_suffix.fullmatch(match.group("body"))
++        if answered is None:
++            continue
++        question = answered.group("question")
++        candidates = {
++            topic.lower()
++            for topic, configured_question in topic_questions.items()
++            if topic.lower() not in known_resolved and configured_question == question
++        }
++        if len(candidates) == 1:
++            topic = candidates.pop()
++            inferred.add(topic)
++            known_resolved.add(topic)
++    return inferred
++
++
+ def unresolved_required_question_topics(text: str) -> set[str]:
+     """Return the set of topics from unresolved ``- [ ] REQUIRED(topic):`` lines."""
+     topics: set[str] = set()
+@@ -87,29 +133,66 @@ def split_todo_blocks(text: str) -> list[str]:
+     return blocks
+
+
+-def validate_handoff_contents(contents: dict[str, str]) -> list[str]:
+-    errors: list[str] = []
+-
+-    for key in (
+-        "summary",
+-        "context",
+-        "approach",
+-        "todo_items",
+-        "target_files",
+-        "validation",
+-        "risks",
+-    ):
+-        value = contents.get(key, "")
+-        if PLACEHOLDER_RE.search(value):
+-            errors.append(f"Component {key!r} contains unresolved placeholder content.")
++def _file_reference_paths(text: str) -> set[str]:
++    paths = {
++        match.group("path").strip().removeprefix("./")
++        for match in MARKDOWN_FILE_LINK_RE.finditer(text)
++    }
++    paths.update(
++        match.group("path").strip().removeprefix("./")
++        for match in BACKTICK_FILE_PATH_RE.finditer(text)
++    )
++    return paths
++
++
++def _todo_target_file_paths(block: str) -> set[str]:
++    target_lines: list[str] = []
++    in_target_section = False
++    for line in block.splitlines():
++        if not in_target_section:
++            if TARGET_FILES_HEADING_RE.match(line):
++                in_target_section = True
++            continue
++        if TODO_SECTION_HEADING_RE.match(line):
++            break
++        target_lines.append(line)
++    return _file_reference_paths("\n".join(target_lines))
++
++
++def _validate_todo_items(
++    todo_text: str,
++    target_files: str,
++    errors: list[str],
++) -> None:
++    todo_identifiers = [
++        int(match.group("id")) for match in TODO_HEADING_RE.finditer(todo_text)
++    ]
++    duplicate_identifiers = sorted(
++        {
++            identifier
++            for identifier in todo_identifiers
++            if todo_identifiers.count(identifier) > 1
++        }
++    )
++    if duplicate_identifiers:
++        labels = ", ".join(
++            f"TODO-{identifier:03d}" for identifier in duplicate_identifiers
++        )
++        errors.append(
++            f"Component 'todo_items' contains duplicate identifiers: {labels}."
++        )
++    if todo_identifiers != sorted(todo_identifiers):
++        errors.append(
++            "Component 'todo_items' identifiers must be in monotonically increasing order."
++        )
+
+-    todo_text = contents.get("todo_items", "")
+     todo_blocks = split_todo_blocks(todo_text)
+     if not todo_blocks:
+         errors.append(
+             "Component 'todo_items' must contain at least one "
+             "TODO-001 style item or checkbox item."
+         )
++    global_target_paths = _file_reference_paths(target_files)
+     for index, block in enumerate(todo_blocks, start=1):
+         label = f"todo item {index}"
+         if not re.search(
+@@ -121,8 +204,13 @@ def validate_handoff_contents(contents: dict[str, str]) -> list[str]:
+             errors.append(f"{label} must contain at least one acceptance checkbox.")
+         if not re.search(r"(?im)^\*\*Target files\*\*|^#+\s+Target files", block):
+             errors.append(f"{label} must contain a Target files section.")
+-        if not FILE_REF_RE.search(block):
++        target_paths = _todo_target_file_paths(block)
++        if not target_paths:
+             errors.append(f"{label} must reference at least one target file.")
++        for path in sorted(target_paths - global_target_paths):
++            errors.append(
++                f"{label} target file {path!r} is not listed in component 'target_files'."
++            )
+
+         if not re.search(
+             r"(?im)^\*\*Validation\*\*|^#+\s+Validation",
+@@ -131,12 +219,35 @@ def validate_handoff_contents(contents: dict[str, str]) -> list[str]:
+             errors.append(f"{label} must contain a Validation section.")
+         if not COMMAND_RE.search(block):
+             errors.append(f"{label} must contain at least one validation command.")
+-    if not FILE_REF_RE.search(contents.get("target_files", "")):
++    if not global_target_paths:
+         errors.append(
+             "Component 'target_files' must contain at least one "
+             "repo-relative Markdown link or backticked file path."
+         )
+
++
++def validate_handoff_contents(contents: dict[str, str]) -> list[str]:
++    errors: list[str] = []
++
++    for key in (
++        "summary",
++        "context",
++        "approach",
++        "todo_items",
++        "target_files",
++        "validation",
++        "risks",
++    ):
++        value = contents.get(key, "")
++        if PLACEHOLDER_RE.search(value):
++            errors.append(f"Component {key!r} contains unresolved placeholder content.")
++
++    _validate_todo_items(
++        contents.get("todo_items", ""),
++        contents.get("target_files", ""),
++        errors,
++    )
++
+     if not COMMAND_RE.search(contents.get("validation", "")):
+         errors.append(
+             "Component 'validation' must contain at least one validation command."
+@@ -149,6 +260,21 @@ def validate_handoff_contents(contents: dict[str, str]) -> list[str]:
+             "answer them or keep the plan out of done."
+         )
+
++    for match in QUESTION_CHECKBOX_RE.finditer(open_questions):
++        if match.group("checked").lower() == "x":
++            continue
++        classification = QUESTION_CLASSIFICATION_RE.match(match.group("body"))
++        if classification is None:
++            errors.append(
++                "Component 'open_questions' contains unchecked unclassified questions; "
++                "classify them as REQUIRED(topic), OPTIONAL, or DEFERRED."
++            )
++        elif classification.group("classification").upper() == "DECIDED":
++            errors.append(
++                "Component 'open_questions' contains an unchecked DECIDED question; "
++                "mark resolved decisions as checked."
++            )
++
+     return errors
+
+
+@@ -160,6 +286,16 @@ def unresolved_required_questions(text: str) -> list[str]:
+     ]
+
+
++def unresolved_required_question_topic(text: str, question: str) -> str | None:
++    topics = {
++        match.group("topic").lower()
++        for match in UNRESOLVED_REQUIRED_QUESTION_RE.finditer(text or "")
++        if match.group("question").strip() == question
++        and match.group("topic") is not None
++    }
++    return next(iter(topics)) if len(topics) == 1 else None
++
++
+ def count_resolved_required_questions(text: str) -> int:
+     """Count resolved (``- [x] REQUIRED:``) questions in the text."""
+     return len(RESOLVED_REQUIRED_QUESTION_RE.findall(text or ""))
+diff --git a/planledger/render.py b/planledger/render.py
+index c92d3c4..31495ce 100644
+--- a/planledger/render.py
++++ b/planledger/render.py
+@@ -1,6 +1,7 @@
+ # ruff: noqa: E501
+ from __future__ import annotations
+
++import re
+ from pathlib import Path
+ from typing import Any
+
+@@ -26,6 +27,20 @@ from planledger.storage import (
+ RENDERED_PLAN_SCHEMA = "planledger.rendered_plan.v2"
+
+
++CHECKED_QUESTION_LINE_RE = re.compile(r"(?m)^\s*[-*]\s+\[[xX]\]\s+\S.*$")
++
++
++def _split_open_question_decisions(content: str) -> tuple[str, list[str]]:
++    open_lines: list[str] = []
++    decisions: list[str] = []
++    for line in content.splitlines():
++        if CHECKED_QUESTION_LINE_RE.match(line):
++            decisions.append(line)
++        else:
++            open_lines.append(line)
++    return "\n".join(open_lines).strip(), decisions
++
++
+ def _append_component(
+     lines: list[str],
+     spec: Any,
+@@ -83,11 +98,16 @@ def render_plan_markdown(
+         f"# {plan.title}",
+         "",
+     ]
++    decisions: list[str] = []
+     for key in ordered_component_keys(plan.components):
+         if key == "request" and not include_request:
+             continue
+         spec = plan.components[key]
+         content = load_component_content(plan, key)
++        if key == "open_questions":
++            content, decisions = _split_open_question_decisions(content)
++            if decisions:
++                lines.extend(["## Decisions", "", *decisions, ""])
+         _append_component(
+             lines,
+             spec,
+diff --git a/planledger/storage.py b/planledger/storage.py
+index ef6f707..67f2ef1 100644
+--- a/planledger/storage.py
++++ b/planledger/storage.py
+@@ -2,9 +2,11 @@
+ from __future__ import annotations
+
+ import copy
++import re
+ import shutil
+ import sys
+-from collections.abc import Iterable
++import tempfile
++from collections.abc import Callable, Iterable
+ from pathlib import Path
+ from typing import Any
+
+@@ -14,7 +16,9 @@ from ledgercore.io import content_hash
+ from planledger.errors import PlanledgerError
+ from planledger.guardrails import (
+     count_resolved_required_questions,
++    infer_untagged_resolved_required_question_topics,
+     resolved_required_question_topics,
++    unresolved_required_question_topic,
+     unresolved_required_question_topics,
+     unresolved_required_questions,
+     validate_handoff_contents,
+@@ -529,17 +533,14 @@ def _profile_done_errors(
+     plan: Plan,
+     contents: dict[str, str],
+ ) -> list[str]:
+-    """Block done when an active profile requires resolved questions.
++    """Block done when configured question topics or counts remain unresolved."""
++    errors: list[str] = []
+
+-    Returns no errors when no profile is active or the configured minimum is 0,
+-    preserving the default permissive behavior.
+-    """
+     profile = active_prompt_profile_for_plan(
+         workspace, plan, request_text=contents.get("request", "")
+     )
+     if profile is None or not profile.active:
+-        # A configured-but-inactive profile still enforces its minimum only
+-        # when active, because the resolved-question gate is plan-scoped.
++        # An enabled configured profile enforces topic and numeric gates even if inactive.
+         configured = load_prompt_profile(
+             workspace.config, request_text=contents.get("request", "")
+         )
+@@ -547,20 +548,39 @@ def _profile_done_errors(
+             return []
+         profile = configured
+
++    open_questions = contents.get("open_questions", "")
++    resolved_topics = resolved_required_question_topics(open_questions)
++    configured_topics = tuple(
++        dict.fromkeys(topic.lower() for topic in profile.required_question_topics)
++    )
++    resolved_topics.update(
++        infer_untagged_resolved_required_question_topics(
++            open_questions,
++            {topic: _default_question_for_topic(topic) for topic in configured_topics},
++            resolved_topics=resolved_topics,
++        )
++    )
++    unresolved_topics = unresolved_required_question_topics(open_questions)
++    missing_topics = [
++        topic
++        for topic in configured_topics
++        if topic not in resolved_topics or topic in unresolved_topics
++    ]
++    if missing_topics:
++        errors.append(
++            "Prompt profile 'planning_workshop' requires resolved answers for "
++            f"configured required topic(s): {', '.join(missing_topics)}."
++        )
++
+     required_count = profile.min_resolved_required_questions_before_done
+-    if required_count <= 0:
+-        return []
+-
+-    resolved = count_resolved_required_questions(contents.get("open_questions", ""))
+-    if resolved < required_count:
+-        return [
+-            (
+-                "Prompt profile 'planning_workshop' requires "
+-                f"{required_count} resolved required question(s) before done; "
+-                f"found {resolved}."
+-            )
+-        ]
+-    return []
++    resolved_count = count_resolved_required_questions(open_questions)
++    if required_count > 0 and resolved_count < required_count:
++        errors.append(
++            "Prompt profile 'planning_workshop' requires "
++            f"{required_count} resolved required question(s) before done; "
++            f"found {resolved_count}."
++        )
++    return errors
+
+
+ def validate_plan(
+@@ -800,6 +820,52 @@ def set_component(
+     )
+
+
++def answer_required_question(
++    workspace: Workspace, plan_id: str, topic: str, answer: str
++) -> Plan:
++    normalized_topic = topic.strip().lower()
++    if not re.fullmatch(r"[a-z0-9_-]+", normalized_topic):
++        raise PlanledgerError(
++            "invalid_question_topic",
++            "Question topics must contain only lowercase letters, digits, underscores, or hyphens.",
++        )
++    if not answer.strip():
++        raise PlanledgerError(
++            "empty_question_answer", "A required-question answer must not be empty."
++        )
++
++    plan = load_plan(workspace, plan_id)
++    content = load_component_content(plan, "open_questions")
++    pattern = re.compile(
++        r"^(?P<bullet>[-*]\s+)\[\s\]\s+REQUIRED\((?P<topic>[a-z0-9_-]+)\):\s*(?P<question>.+?)\s*$",
++        re.IGNORECASE,
++    )
++    lines = content.splitlines()
++    for index, line in enumerate(lines):
++        match = pattern.match(line)
++        if match is None or match.group("topic").lower() != normalized_topic:
++            continue
++        lines[index] = (
++            f"{match.group('bullet')}[x] REQUIRED({match.group('topic')}): "
++            f"{match.group('question')} Answer: {answer.strip()}"
++        )
++        updated = "\n".join(lines)
++        if content.endswith("\n"):
++            updated += "\n"
++        return set_component(
++            workspace,
++            plan_id,
++            "open_questions",
++            updated,
++            reason=f"Answered REQUIRED({normalized_topic}) question.",
++        )
++
++    raise PlanledgerError(
++        "required_question_not_found",
++        f"No unresolved REQUIRED({normalized_topic}) question exists for plan {plan_id}.",
++    )
++
++
+ def append_component(
+     workspace: Workspace,
+     plan_id: str,
+@@ -841,31 +907,59 @@ def set_plan_status(
+     )
+
+
++def _version_collision(target: Path) -> PlanledgerError:
++    return PlanledgerError(
++        "PLANLEDGER_VERSION_COLLISION",
++        f"Version snapshot already exists: {target}.",
++        details={"path": str(target)},
++    )
++
++
++def _publish_snapshot(target: Path, populate: Callable[[Path], None]) -> Path:
++    target.parent.mkdir(parents=True, exist_ok=True)
++    if target.exists() or target.is_symlink():
++        raise _version_collision(target)
++
++    temporary = Path(tempfile.mkdtemp(prefix=f".{target.name}.tmp-", dir=target.parent))
++    try:
++        populate(temporary)
++        if target.exists() or target.is_symlink():
++            raise _version_collision(target)
++        try:
++            temporary.rename(target)
++        except FileExistsError as exc:
++            raise _version_collision(target) from exc
++    except Exception:
++        shutil.rmtree(temporary, ignore_errors=True)
++        raise
++    return target
++
++
+ def snapshot_version(plan: Plan) -> Path:
+     target = version_snapshot_dir(plan, plan.version)
+-    if target.exists():
+-        shutil.rmtree(target)
+-    target.mkdir(parents=True, exist_ok=True)
+-    shutil.copy2(plan_metadata_path_from_dir(plan.path), target / "plan.yaml")
+-    shutil.copytree(plan.path / "components", target / "components")
+-    manifest = {
+-        "plan_id": plan.plan_id,
+-        "version": plan.version,
+-        "status": plan.status,
+-        "generated_at": now_iso(),
+-        "components": {
+-            key: {
+-                "path": spec.path,
+-                "sha256": spec.sha256,
+-            }
+-            for key, spec in sorted(
+-                plan.components.items(),
+-                key=lambda item: (item[1].order, item[0]),
+-            )
+-        },
+-    }
+-    _write_yaml(target / "manifest.yaml", manifest)
+-    return target
++
++    def populate(directory: Path) -> None:
++        shutil.copy2(plan_metadata_path_from_dir(plan.path), directory / "plan.yaml")
++        shutil.copytree(plan.path / "components", directory / "components")
++        manifest = {
++            "plan_id": plan.plan_id,
++            "version": plan.version,
++            "status": plan.status,
++            "generated_at": now_iso(),
++            "components": {
++                key: {
++                    "path": spec.path,
++                    "sha256": spec.sha256,
++                }
++                for key, spec in sorted(
++                    plan.components.items(),
++                    key=lambda item: (item[1].order, item[0]),
++                )
++            },
++        }
++        _write_yaml(directory / "manifest.yaml", manifest)
++
++    return _publish_snapshot(target, populate)
+
+
+ def parse_version(value: str) -> int:
+@@ -1053,6 +1147,10 @@ def _compute_active_workshop_next_action(workspace: Workspace) -> dict[str, Any]
+         "status": None,
+         "blockers": [],
+         "validation_errors": workshop_errors,
++        "resolved_required_questions_count": count_resolved_required_questions(
++            contents.get("open_questions", "")
++        ),
++        "questions_remaining_count": len(unresolved),
+     }
+     if unresolved:
+         return {
+@@ -1060,6 +1158,9 @@ def _compute_active_workshop_next_action(workspace: Workspace) -> dict[str, Any]
+             "next_item": "answer_required_workshop_question",
+             "next_command": None,
+             "question": unresolved[0],
++            "topic": unresolved_required_question_topic(
++                contents.get("open_questions", ""), unresolved[0]
++            ),
+         }
+     profile = load_prompt_profile(workspace.config, name="planning_workshop")
+     if (
+@@ -1097,7 +1198,7 @@ def _compute_active_workshop_next_action(workspace: Workspace) -> dict[str, Any]
+             **base,
+             "next_item": "mark_workshop_shaped",
+             "next_command": (
+-                f"planledger workshop status {workshop.workshop_id} shaped "
++                f"planledger workshop status shaped --workshop {workshop.workshop_id} "
+                 '--reason "Examples, scope, and scenarios are clear."'
+             ),
+         }
+@@ -1113,7 +1214,7 @@ def _compute_active_workshop_next_action(workspace: Workspace) -> dict[str, Any]
+     return None
+
+
+-def compute_next_action(
++def _compute_next_action(
+     workspace: Workspace | None, plan_id: str | None = None
+ ) -> dict[str, Any]:
+     """Compute the recommended next action for an agent.
+@@ -1184,9 +1285,15 @@ def compute_next_action(
+         configured_profile.to_dict() if configured_profile.enabled else None
+     )
+
++    open_questions_text = contents.get("open_questions", "")
++    resolved_required_count = count_resolved_required_questions(open_questions_text)
++    questions_remaining_count = len(unresolved_required_questions(open_questions_text))
++
+     def attach(result: dict[str, Any]) -> dict[str, Any]:
+         if profile_payload is not None:
+             result["prompt_profile"] = profile_payload
++        result.setdefault("resolved_required_questions_count", resolved_required_count)
++        result.setdefault("questions_remaining_count", questions_remaining_count)
+         return result
+
+     errors = validate_plan(plan, for_done=True, workspace=workspace)
+@@ -1197,6 +1304,25 @@ def compute_next_action(
+         if plan.components[key].required and not contents.get(key, "").strip()
+     ]
+
++    if len(empty_required) > 1:
++        return attach(
++            {
++                "workspace_initialized": True,
++                "plan_id": plan.plan_id,
++                "status": plan.status,
++                "next_item": "fill_components",
++                "next_command": "planledger plan apply --file -",
++                "agent_instruction": (
++                    "Inspect the repository, then populate all evidence-backed required "
++                    "components in one structured update. Leave decisions that require "
++                    "the human as explicit REQUIRED(topic) questions."
++                ),
++                "missing_required_components": empty_required,
++                "blockers": [],
++                "validation_errors": errors,
++            }
++        )
++
+     if empty_required:
+         first_empty = empty_required[0]
+         return attach(
+@@ -1205,8 +1331,9 @@ def compute_next_action(
+                 "plan_id": plan.plan_id,
+                 "status": plan.status,
+                 "next_item": "fill_component",
++                "missing_required_components": empty_required,
+                 "next_command": (
+-                    f"planledger plan component set {plan.plan_id} {first_empty} "
++                    f"planledger plan component set {first_empty} --plan {plan.plan_id} "
+                     f"--file /tmp/{first_empty}.md"
+                 ),
+                 "blockers": [],
+@@ -1214,7 +1341,7 @@ def compute_next_action(
+             }
+         )
+
+-    unresolved = unresolved_required_questions(contents.get("open_questions", ""))
++    unresolved = unresolved_required_questions(open_questions_text)
+     if unresolved:
+         first_question = unresolved[0]
+         return attach(
+@@ -1225,6 +1352,9 @@ def compute_next_action(
+                 "next_item": "answer_required_question",
+                 "next_command": None,
+                 "question": first_question,
++                "topic": unresolved_required_question_topic(
++                    open_questions_text, first_question
++                ),
+                 "agent_instruction": (
+                     "Ask this one required question, include your recommended "
+                     "answer, and stop."
+@@ -1246,6 +1376,16 @@ def compute_next_action(
+     ):
+         open_questions_text = contents.get("open_questions", "")
+         resolved_topics = resolved_required_question_topics(open_questions_text)
++        resolved_topics.update(
++            infer_untagged_resolved_required_question_topics(
++                open_questions_text,
++                {
++                    topic: _default_question_for_topic(topic)
++                    for topic in configured_profile.required_question_topics
++                },
++                resolved_topics=resolved_topics,
++            )
++        )
+         unresolved_topics = unresolved_required_question_topics(open_questions_text)
+         resolved_required_count = count_resolved_required_questions(open_questions_text)
+         topics_remaining = [
+@@ -1347,6 +1487,32 @@ def compute_next_action(
+     )
+
+
++def compute_next_action(
++    workspace: Workspace | None, plan_id: str | None = None
++) -> dict[str, Any]:
++    result = _compute_next_action(workspace, plan_id)
++    result["next_action_schema"] = "planledger.next_action.v2"
++    defaults: dict[str, Any] = {
++        "workspace_initialized": workspace is not None,
++        "plan_id": None,
++        "status": None,
++        "next_item": None,
++        "next_command": None,
++        "topic": None,
++        "question": None,
++        "agent_instruction": None,
++        "missing_required_components": [],
++        "resolved_required_questions_count": 0,
++        "questions_remaining_count": 0,
++        "blockers": [],
++        "validation_errors": [],
++        "prompt_profile": None,
++    }
++    for key, value in defaults.items():
++        result.setdefault(key, value)
++    return result
++
++
+ VALID_WORKSHOP_STATUSES: set[WorkshopStatus] = {
+     "new",
+     "exploring",
+@@ -1781,30 +1947,30 @@ def set_workshop_status(
+
+ def snapshot_workshop_version(workshop: Workshop) -> Path:
+     target = workshop_version_snapshot_dir(workshop, workshop.version)
+-    if target.exists():
+-        shutil.rmtree(target)
+-    target.mkdir(parents=True, exist_ok=True)
+-    shutil.copy2(
+-        workshop_metadata_path_from_dir(workshop.path), target / "workshop.yaml"
+-    )
+-    shutil.copytree(workshop.path / "components", target / "components")
+-    _write_yaml(
+-        target / "manifest.yaml",
+-        {
+-            "workshop_id": workshop.workshop_id,
+-            "version": workshop.version,
+-            "status": workshop.status,
+-            "generated_at": now_iso(),
+-            "components": {
+-                k: {"path": v.path, "sha256": v.sha256}
+-                for k, v in sorted(
+-                    workshop.components.items(),
+-                    key=lambda item: (item[1].order, item[0]),
+-                )
++
++    def populate(directory: Path) -> None:
++        shutil.copy2(
++            workshop_metadata_path_from_dir(workshop.path), directory / "workshop.yaml"
++        )
++        shutil.copytree(workshop.path / "components", directory / "components")
++        _write_yaml(
++            directory / "manifest.yaml",
++            {
++                "workshop_id": workshop.workshop_id,
++                "version": workshop.version,
++                "status": workshop.status,
++                "generated_at": now_iso(),
++                "components": {
++                    key: {"path": spec.path, "sha256": spec.sha256}
++                    for key, spec in sorted(
++                        workshop.components.items(),
++                        key=lambda item: (item[1].order, item[0]),
++                    )
++                },
+             },
+-        },
+-    )
+-    return target
++        )
++
++    return _publish_snapshot(target, populate)
+
+
+ def list_workshop_versions(workshop: Workshop) -> list[str]:
+diff --git a/skills/planledger/SKILL.md b/skills/planledger/SKILL.md
+index ea690dd..50003fc 100644
+--- a/skills/planledger/SKILL.md
++++ b/skills/planledger/SKILL.md
+@@ -182,6 +182,10 @@ A component may supply a complete Markdown fragment. If its first non-whitespace
+
+ `done` means the implementation brief is structurally ready for coding-agent handoff. Plan validation does not mean the implementation itself has passed its tests.
+
++## Mutation safety
++
++Read-only repository inspection can be parallelized. Planledger mutations must be sequential: never launch multiple writers concurrently or chain multiple mutating heredocs in one shell command. Prefer one structured YAML apply for initial multi-component population. Wait for each mutation to finish and inspect its result before issuing the next write.
++
+ ## Planning protocol
+
+ 1. Create the plan:
+@@ -189,17 +193,22 @@ A component may supply a complete Markdown fragment. If its first non-whitespace
+    Or use stdin for the request:
+    `cat <<'MD' | planledger plan create --title "Short title" --stdin`
+ 2. Inspect repository files relevant to the request.
+-3. Populate required components. Prefer `--stdin` or `--file -` for multiline content:
+-   - `cat <<'MD' | planledger plan component set summary --stdin --reason "Define summary."`
+-   - Or use `plan apply --file -` for multi-component population in one versioned update.
+-4. Set required components:
+-   - `summary`
+-   - `context`
+-   - `approach`
+-   - `todo_items`
+-   - `target_files`
+-   - `validation`
+-   - `risks`
++3. Populate required components together in one structured update when creating a plan. Prefer safe YAML and include `schema`, `operation: update`, `plan_id`, a non-empty `reason`, and every evidence-backed required component:
++   ```yaml
++   schema: planledger.structured_plan.v1
++   operation: update
++   plan_id: plan-0001
++   reason: Populate repository-backed implementation components.
++   components:
++     summary: "A concise, source-backed handoff."
++     context: "Repository evidence and constraints."
++     approach: "One selected implementation path."
++     todo_items: "Structured TODO-001 items."
++     target_files: "Every TODO target, listed globally."
++     validation: "Commands that will be run."
++     risks: "Risks and mitigations."
++   ```
++4. Use `planledger plan component set COMPONENT --plan PLAN_ID ... --reason REASON` only for an isolated correction. Do not launch Planledger writes concurrently or chain multiple mutating heredocs. Wait for each write to finish, then refresh `next-action` before another mutation.
+ 5. Set optional components when useful:
+    - `open_questions`
+    - `assumptions`
+@@ -225,6 +234,7 @@ planledger --json next-action --plan PLAN_ID
+
+ Map the returned `next_item` to behavior:
+
++- `fill_components`: populate all listed required components in one safe YAML `plan apply --file -` update with a non-empty reason, then refresh `next-action`.
+ - `fill_component`: populate the named component.
+ - `answer_required_question`: ask only the surfaced `question` and stop.
+ - `ask_plan_question`: when it carries a `topic`, record `- [ ] REQUIRED(topic): ...`, ask exactly that one question with a recommended answer, and stop. When it has no `topic`, ask exactly one unresolved plan-quality question and stop.
+@@ -237,11 +247,17 @@ Do not mark a plan `done` until `next-action` indicates done-readiness (`mark_do
+
+ ## Question protocol
+
+-- If required decisions are missing, write them to `open_questions`, ask the user in chat, and stop.
+-- Do not invent answers to required questions from inference.
+-- When the user answers, update `open_questions`, `assumptions`, `approach`, and `todo_items` with a reason.
+-- If proceeding under assumptions, state the assumptions explicitly in the `assumptions` component.
+-- Mark resolved required questions with `- [x] REQUIRED:` syntax so the guardrail allows `done`.
++- Record required questions as `- [ ] REQUIRED(topic): <question>` and preserve the topic through resolution.
++- When the user answers, run `planledger plan question answer --plan PLAN_ID --topic TOPIC --answer TEXT`. Reflect the answer in relevant components with a specific mutation reason.
++- Do not invent answers to unresolved required questions from inference. Inspect repository evidence first, then ask one question with a recommended answer and stop.
++- Use `- [ ] OPTIONAL: ...` or `- [ ] DEFERRED: ...` only for intentionally open non-blocking questions. Use checked `- [x] DECIDED: ...` for explicit resolved decisions.
++- If proceeding under an assumption, state it explicitly in `assumptions` and do not disguise a human decision as an assumption.
++
++## Architecture decision protocol
++
++- Inspect the repository and select one evidence-backed implementation path. Do not leave alternatives such as "if needed", "either A or B", or "choose later" in `approach` or `todo_items`.
++- If the choice requires human input, record `REQUIRED(topic)`, recommend one option, ask only that question, and stop.
++- If an item is intentionally outside this implementation, record it as `DEFERRED`; use `OPTIONAL` only when it is genuinely non-blocking.
+
+ ## Planning interview profile protocol
+
+@@ -250,11 +266,10 @@ When `planledger --json next-action` returns `prompt_profile.name == "planning_w
+ Rules:
+
+ - If the question can be answered by inspecting repository files, inspect the repository instead of asking the user.
+-- Record each required question in the `open_questions` component as a `- [ ] REQUIRED:` line before or when you ask it.
+-- Ask exactly one unresolved plan-quality question per turn and include a recommended answer immediately below it.
+-- Do not ask multiple questions in one response.
+-- When the user answers, update the line to `- [x] REQUIRED: <question> — Answer: <answer>`, then reflect the answer in `assumptions`, `approach`, `todo_items`, `target_files`, or `validation` when relevant.
+-- Run `planledger --json next-action --plan PLAN_ID` again and ask the next question only if it reports another question is needed (`next_item == "ask_plan_question"` or `next_item == "answer_required_question"`).
++- Record each required question in `open_questions` as `- [ ] REQUIRED(topic): <question>` before or when you ask it.
++- Ask exactly one unresolved plan-quality question per turn, include a recommended answer, then stop and wait for the user.
++- When the user answers, run `planledger plan question answer --plan PLAN_ID --topic TOPIC --answer TEXT`; do not remove or change the `REQUIRED(topic)` tag. Reflect the answer in relevant plan components with a specific reason.
++- Run `planledger --json next-action --plan PLAN_ID` again and ask another question only if the result reports `ask_plan_question` or `answer_required_question`.
+ - When `next_item == "answer_required_question"`, ask only the surfaced `question`, include your recommended answer, and stop.
+
+ This profile is an optional Planledger prompt profile obeyed by this single skill. It does not create a separate skill, it does not make the CLI interview the user itself, and it does not replace the `open_questions` component.
+@@ -303,8 +318,9 @@ Before setting `done`:
+
+ - Confirm every TODO has a **Validation** heading and at least one recognizable command inside that TODO block. The global `validation` component remains the repository-wide acceptance plan.
+
+-5. Confirm the plan has no unresolved required questions (no `- [ ] REQUIRED:` in `open_questions`).
+-6. Confirm the human approved the plan or explicitly requested a finished handoff.
++5. Confirm no required topic remains unresolved, no unchecked unclassified question remains, and open items use `OPTIONAL` or `DEFERRED`.
++6. Confirm TODO IDs are unique and increasing and every per-item target file appears in the global `target_files` component.
++7. Confirm the human approved the plan or explicitly requested a finished handoff.
+
+ Then run:
+
+@@ -327,35 +343,28 @@ Example:
+
+ ```bash
+ planledger plan status rework --reason "Human requested a smaller migration step."
+-planledger plan component set todo_items --file /tmp/todos.md --reason "Split migration from API changes."
++planledger plan component set todo_items --plan plan-0001 --file /tmp/todos.md --reason "Split migration from API changes."
+ planledger plan build
+ planledger plan validate
+ ```
+
+-Use `planledger plan apply --file - --dry-run` before large multi-component updates or when the JSON is hand-written. For small targeted updates, direct `planledger plan apply --file -` is acceptable.
+-
+-Use bundles for batch creation/update only when they make the operation clearer than individual component commands. Do not force temporary files just to dry-run JSON; prefer stdin with `--file -`.
+-
+-Prefer `planledger plan apply --file -` for multi-component population without temporary files:
++Prefer one structured batch update for initial multi-component population. Bundles accept JSON and safe YAML, and every update requires a non-empty `reason`. Use `--dry-run` for a hand-written bundle before applying it.
+
+ ```bash
+-cat <<'JSON' | planledger plan apply --file -
+-{
+-  "schema": "planledger.structured_plan.v1",
+-  "operation": "update",
+-  "plan_id": "plan-0004",
+-  "reason": "Populate implementation handoff plan.",
+-  "components": {
+-    "summary": "...",
+-    "context": "...",
+-    "approach": "...",
+-    "todo_items": "...",
+-    "target_files": "...",
+-    "validation": "...",
+-    "risks": "..."
+-  }
+-}
+-JSON
++cat <<'YAML' | planledger plan apply --file -
++schema: planledger.structured_plan.v1
++operation: update
++plan_id: plan-0004
++reason: Populate the implementation handoff plan.
++components:
++  summary: "Evidence-backed implementation handoff."
++  context: "Repository evidence and constraints."
++  approach: "One selected implementation path."
++  todo_items: "Structured TODO-001 items."
++  target_files: "Every TODO target, listed globally."
++  validation: "Commands that will be run."
++  risks: "Risks and mitigations."
++YAML
+ ```
+
+ ## Which read command to use
+@@ -413,20 +422,9 @@ planledger status --check
+ planledger init
+ planledger --json plan list
+ planledger plan create --title "Short title" --request "Original request"
+-cat <<'MD' | planledger plan component set summary --stdin --reason "Define summary."
+-Summary from stdin.
+-MD
+-cat <<'MD' | planledger plan component set context --stdin
+-Context from stdin.
+-MD
+-planledger plan component set approach --file approach.md
+-planledger plan component set todo_items --file todos.md
+-planledger plan component set target_files --file target_files.md
+-planledger plan component set validation --file validation.md
+-planledger plan component set risks --file risks.md
+-cat <<'JSON' | planledger plan apply --file -
+-{ "schema": "planledger.structured_plan.v1", "operation": "update", "plan_id": "plan-0001", "reason": "Batch update.", "components": { "summary": "..." } }
+-JSON
++# For initial population, prepare one YAML bundle with a non-empty reason
++planledger plan apply --file plan.yaml --dry-run
++planledger plan apply --file plan.yaml
+ planledger plan build
+ planledger plan validate
+ planledger plan status done --reason "Ready for handoff."
+diff --git a/tests/test_concurrent_plan_writes.py b/tests/test_concurrent_plan_writes.py
+new file mode 100644
+index 0000000..d848be7
+--- /dev/null
++++ b/tests/test_concurrent_plan_writes.py
+@@ -0,0 +1,165 @@
++from __future__ import annotations
++
++import json
++import subprocess
++import sys
++import time
++from pathlib import Path
++
++import yaml
++
++from planledger.plan_store import version_snapshot_dir
++from planledger.project_context import load_workspace
++from planledger.storage import list_versions, load_component_content, load_plan
++
++_FIRST_WRITER_SCRIPT = """
++import sys
++import time
++from pathlib import Path
++
++from planledger import cli
++
++entered = Path(sys.argv.pop(1))
++release = Path(sys.argv.pop(1))
++original_set_component = cli.set_component
++
++def blocked_set_component(workspace, *args, **kwargs):
++    entered.touch()
++    while not release.exists():
++        time.sleep(0.005)
++    return original_set_component(workspace, *args, **kwargs)
++
++cli.set_component = blocked_set_component
++from planledger.launcher import main
++main()
++"""
++
++
++def _cli_command(workspace: Path, component: str, text: str, reason: str) -> list[str]:
++    return [
++        sys.executable,
++        "-c",
++        "from planledger.launcher import main; main()",
++        "--cwd",
++        str(workspace),
++        "--json",
++        "plan",
++        "component",
++        "set",
++        component,
++        "--plan",
++        "plan-0001",
++        "--text",
++        text,
++        "--reason",
++        reason,
++    ]
++
++
++def test_concurrent_component_writes_are_serialized(
++    initialized_workspace: Path, invoke, tmp_path: Path
++) -> None:
++    created = invoke(
++        initialized_workspace,
++        "plan",
++        "create",
++        "--title",
++        "Concurrent writes",
++        "--request",
++        "Check write serialization.",
++    )
++    assert created.exit_code == 0, created.stdout
++
++    entered = tmp_path / "first-writer-entered"
++    release = tmp_path / "release-first-writer"
++    first_command = [
++        sys.executable,
++        "-c",
++        _FIRST_WRITER_SCRIPT,
++        str(entered),
++        str(release),
++        "--cwd",
++        str(initialized_workspace),
++        "--json",
++        "plan",
++        "component",
++        "set",
++        "summary",
++        "--plan",
++        "plan-0001",
++        "--text",
++        "Concurrent summary.",
++        "--reason",
++        "first writer",
++    ]
++    repository_root = Path(__file__).resolve().parents[1]
++    first = subprocess.Popen(
++        first_command,
++        cwd=repository_root,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++        text=True,
++    )
++    try:
++        deadline = time.monotonic() + 15
++        while not entered.exists() and first.poll() is None:
++            if time.monotonic() >= deadline:
++                raise AssertionError("first writer did not enter the mutation")
++            time.sleep(0.01)
++        assert entered.exists(), "first writer exited before entering the mutation"
++
++        second = subprocess.run(
++            _cli_command(
++                initialized_workspace,
++                "approach",
++                "Concurrent approach.",
++                "second writer",
++            ),
++            cwd=repository_root,
++            capture_output=True,
++            text=True,
++            timeout=15,
++            check=False,
++        )
++        assert second.returncode != 0
++        assert json.loads(second.stdout)["error"]["code"] == "PLANLEDGER_ACTIVE_WRITER"
++    finally:
++        release.touch()
++        first_stdout, first_stderr = first.communicate(timeout=30)
++
++    assert first.returncode == 0, first_stdout + first_stderr
++
++    retry = subprocess.run(
++        _cli_command(
++            initialized_workspace,
++            "approach",
++            "Concurrent approach.",
++            "retry after first writer",
++        ),
++        cwd=repository_root,
++        capture_output=True,
++        text=True,
++        timeout=30,
++        check=False,
++    )
++    assert retry.returncode == 0, retry.stdout + retry.stderr
++
++    workspace = load_workspace(initialized_workspace)
++    plan = load_plan(workspace, "plan-0001")
++    assert load_component_content(plan, "summary").strip() == "Concurrent summary."
++    assert load_component_content(plan, "approach").strip() == "Concurrent approach."
++    assert list_versions(plan) == ["v0001", "v0002", "v0003"]
++
++    for label in list_versions(plan):
++        snapshot = version_snapshot_dir(plan, int(label.removeprefix("v")))
++        assert (snapshot / "plan.yaml").is_file()
++        assert (snapshot / "manifest.yaml").is_file()
++        assert (snapshot / "components").is_dir()
++        manifest = yaml.safe_load((snapshot / "manifest.yaml").read_text())
++        assert manifest["version"] == int(label.removeprefix("v"))
++        for spec in plan.components.values():
++            assert (snapshot / spec.path).is_file()
++
++    validation = invoke(initialized_workspace, "plan", "validate", "plan-0001")
++    assert validation.exit_code == 0, validation.stdout
++    assert "valid" in validation.stdout.lower()
+diff --git a/tests/test_docs_cli_contract.py b/tests/test_docs_cli_contract.py
+new file mode 100644
+index 0000000..dc0151e
+--- /dev/null
++++ b/tests/test_docs_cli_contract.py
+@@ -0,0 +1,213 @@
++from __future__ import annotations
++
++import re
++from pathlib import Path
++from typing import Any
++
++import pytest
++from typer.testing import CliRunner
++
++from planledger.bundle import load_bundle
++from planledger.cli import app
++
++REPO_ROOT = Path(__file__).resolve().parents[1]
++
++
++def _documented_heredoc_bundle(relative_path: str) -> str:
++    source = (REPO_ROOT / relative_path).read_text(encoding="utf-8")
++    match = re.search(
++        r"cat <<'YAML' \| planledger plan apply --file -\n(.*?)\nYAML",
++        source,
++        re.DOTALL,
++    )
++    assert match is not None, f"No documented YAML apply bundle in {relative_path}"
++    return match.group(1)
++
++
++def _documented_cli_yaml_bundle() -> str:
++    source = (REPO_ROOT / "docs" / "cli.md").read_text(encoding="utf-8")
++    match = re.search(r"```yaml\n(.*?)\n```", source, re.DOTALL)
++    assert match is not None, "No YAML bundle example in docs/cli.md"
++    return match.group(1)
++
++
++def _create_scratch_workspace(tmp_path: Path, runner: CliRunner) -> Path:
++    project = tmp_path / "project"
++    project.mkdir()
++    (tmp_path / "ledger").mkdir()
++    result = runner.invoke(
++        app,
++        [
++            "--cwd",
++            str(project),
++            "init",
++            "--project-name",
++            "Documentation contract",
++            "--create-external-store",
++        ],
++    )
++    assert result.exit_code == 0, result.stdout
++
++    from tests.conftest import configure_prompt_profile
++
++    configure_prompt_profile(
++        project,
++        enabled=False,
++        required_question_topics=[],
++    )
++    return project
++
++
++def _invoke(runner: CliRunner, project: Path, *args: str, input: str | None = None):
++    return runner.invoke(app, ["--cwd", str(project), *args], input=input)
++
++
++@pytest.mark.parametrize(
++    ("relative_path", "request_args", "export_args"),
++    [
++        (
++            "README.md",
++            ("--request-file", "planning/review-request.md"),
++            ("--out", "storage_migration_implementation_brief.md"),
++        ),
++        (
++            "docs/quickstart.md",
++            ("--request", "Please review how we can add feature A."),
++            (),
++        ),
++    ],
++)
++def test_documented_batch_workflow_runs_to_export(
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++    runner: CliRunner,
++    relative_path: str,
++    request_args: tuple[str, ...],
++    export_args: tuple[str, ...],
++) -> None:
++    project = _create_scratch_workspace(tmp_path, runner)
++    monkeypatch.chdir(project)
++    if "--request-file" in request_args:
++        request_file = project / "planning" / "review-request.md"
++        request_file.parent.mkdir()
++        request_file.write_text("Review the storage migration.", encoding="utf-8")
++
++    created = _invoke(
++        runner,
++        project,
++        "plan",
++        "create",
++        "--title",
++        "Documentation contract plan",
++        *request_args,
++    )
++    assert created.exit_code == 0, created.stdout
++
++    bundle = _documented_heredoc_bundle(relative_path)
++    applied = _invoke(
++        runner,
++        project,
++        "plan",
++        "apply",
++        "--file",
++        "-",
++        input=bundle,
++    )
++    assert applied.exit_code == 0, applied.stdout
++
++    for command in (
++        ("plan", "build"),
++        ("plan", "validate"),
++        ("plan", "status", "done", "--reason", "Ready for coding agent handoff."),
++        ("plan", "export", *export_args),
++    ):
++        result = _invoke(runner, project, *command)
++        assert result.exit_code == 0, result.stdout
++
++    if export_args:
++        assert (project / export_args[-1]).is_file()
++
++
++def test_cli_reference_yaml_bundle_loads_and_dry_runs(
++    tmp_path: Path,
++    runner: CliRunner,
++) -> None:
++    project = _create_scratch_workspace(tmp_path, runner)
++    created = _invoke(
++        runner,
++        project,
++        "plan",
++        "create",
++        "--title",
++        "CLI reference contract",
++        "--request",
++        "Review the migration path.",
++    )
++    assert created.exit_code == 0, created.stdout
++
++    bundle_path = tmp_path / "cli-example.yaml"
++    bundle_path.write_text(_documented_cli_yaml_bundle(), encoding="utf-8")
++    bundle: dict[str, Any] = load_bundle(bundle_path)
++    assert bundle["operation"] == "update"
++    assert bundle["plan_id"] == "plan-0001"
++    assert bundle["reason"]
++
++    result = _invoke(
++        runner,
++        project,
++        "plan",
++        "apply",
++        "--file",
++        str(bundle_path),
++        "--dry-run",
++    )
++    assert result.exit_code == 0, result.stdout
++
++
++def test_cli_reference_component_set_signature_executes(
++    tmp_path: Path,
++    runner: CliRunner,
++) -> None:
++    project = _create_scratch_workspace(tmp_path, runner)
++    created = _invoke(
++        runner,
++        project,
++        "plan",
++        "create",
++        "--title",
++        "Component command contract",
++        "--request",
++        "Review the migration path.",
++    )
++    assert created.exit_code == 0, created.stdout
++
++    cli_reference = (REPO_ROOT / "docs" / "cli.md").read_text(encoding="utf-8")
++    assert "planledger plan component set COMPONENT [--plan PLAN_ID]" in cli_reference
++    result = _invoke(
++        runner,
++        project,
++        "plan",
++        "component",
++        "set",
++        "summary",
++        "--plan",
++        "plan-0001",
++        "--text",
++        "A documented component update.",
++        "--reason",
++        "Verify the documented component-first command.",
++    )
++    assert result.exit_code == 0, result.stdout
++
++    shown = _invoke(
++        runner,
++        project,
++        "plan",
++        "component",
++        "show",
++        "summary",
++        "--plan",
++        "plan-0001",
++    )
++    assert shown.exit_code == 0, shown.stdout
++    assert "A documented component update." in shown.stdout
+diff --git a/tests/test_next_action.py b/tests/test_next_action.py
+index 274fa1d..41ca0be 100644
+--- a/tests/test_next_action.py
++++ b/tests/test_next_action.py
+@@ -4,9 +4,39 @@ from pathlib import Path
+
+ from planledger.storage import compute_next_action, initialize_project
+
++_NEXT_ACTION_COMMON_KEYS = {
++    "next_action_schema",
++    "workspace_initialized",
++    "plan_id",
++    "status",
++    "next_item",
++    "next_command",
++    "topic",
++    "question",
++    "agent_instruction",
++    "missing_required_components",
++    "resolved_required_questions_count",
++    "questions_remaining_count",
++    "blockers",
++    "validation_errors",
++    "prompt_profile",
++}
++
++
++def _assert_next_action_contract(result) -> None:
++    assert _NEXT_ACTION_COMMON_KEYS <= result.keys()
++    assert result["next_action_schema"] == "planledger.next_action.v2"
++    assert isinstance(result["workspace_initialized"], bool)
++    assert isinstance(result["missing_required_components"], list)
++    assert isinstance(result["resolved_required_questions_count"], int)
++    assert isinstance(result["questions_remaining_count"], int)
++    assert isinstance(result["blockers"], list)
++    assert isinstance(result["validation_errors"], list)
++
+
+ def test_next_action_uninitialized() -> None:
+     result = compute_next_action(None)
++    _assert_next_action_contract(result)
+     assert result["workspace_initialized"] is False
+     assert result["next_item"] == "init"
+     assert result["plan_id"] is None
+@@ -35,7 +65,8 @@ def test_next_action_accepts_command_local_json(
+     payload = json.loads(result.stdout)
+     assert payload["ok"] is True
+     assert payload["command"] == "next-action"
+-    assert payload["result"]["next_item"] == "fill_component"
++    assert payload["result"]["next_item"] == "fill_components"
++    _assert_next_action_contract(payload["result"])
+
+
+ def test_next_action_root_json_still_works(initialized_workspace: Path, invoke) -> None:
+@@ -58,6 +89,7 @@ def test_next_action_root_json_still_works(initialized_workspace: Path, invoke)
+     payload = json.loads(result.stdout)
+     assert payload["ok"] is True
+     assert payload["command"] == "next-action"
++    _assert_next_action_contract(payload["result"])
+
+
+ def test_next_action_no_plans(tmp_path: Path) -> None:
+@@ -67,13 +99,14 @@ def test_next_action_no_plans(tmp_path: Path) -> None:
+         create_sibling_store=True,
+     )
+     result = compute_next_action(workspace)
++    _assert_next_action_contract(result)
+     assert result["workspace_initialized"] is True
+     assert result["next_item"] == "create_plan"
+     assert result["plan_id"] is None
+
+
+ def test_next_action_empty_required_components(
+-    initialized_workspace: Path, invoke
++    initialized_workspace: Path, invoke, monkeypatch
+ ) -> None:
+     create = invoke(
+         initialized_workspace,
+@@ -86,16 +119,44 @@ def test_next_action_empty_required_components(
+     )
+     assert create.exit_code == 0, create.stdout
+
+-    result, payload = (
+-        invoke(initialized_workspace, "--json", "next-action"),
+-        None,
++    from tests.test_plan_status import _fill_required_components
++
++    _fill_required_components(initialized_workspace, invoke)
++    clear = invoke(
++        initialized_workspace,
++        "plan",
++        "component",
++        "set",
++        "summary",
++        "--text",
++        "",
+     )
++    assert clear.exit_code == 0, clear.stdout
++
+     import json
+
++    result = invoke(initialized_workspace, "--json", "next-action")
+     payload = json.loads(result.stdout)
+     assert payload["ok"] is True
+     assert payload["result"]["next_item"] == "fill_component"
+     assert payload["result"]["plan_id"] == "plan-0001"
++    _assert_next_action_contract(payload["result"])
++    assert payload["result"]["missing_required_components"] == ["summary"]
++
++    command = payload["result"]["next_command"]
++    assert command == (
++        "planledger plan component set summary --plan plan-0001 --file /tmp/summary.md"
++    )
++
++    import shlex
++
++    from planledger import cli as cli_module
++
++    monkeypatch.setattr(
++        cli_module, "read_input_text", lambda *_args, **_kwargs: "Filled summary."
++    )
++    applied = invoke(initialized_workspace, *shlex.split(command)[1:])
++    assert applied.exit_code == 0, applied.stdout
+
+
+ def test_next_action_with_explicit_plan_id(initialized_workspace: Path, invoke) -> None:
+@@ -146,6 +207,7 @@ def test_next_action_with_plan_option(initialized_workspace: Path, invoke) -> No
+
+
+ def test_next_action_done_plan(initialized_workspace: Path, invoke) -> None:
++    _disable_contract_prompt_profile(initialized_workspace)
+     from tests.test_plan_status import _fill_required_components
+
+     create = invoke(
+@@ -177,6 +239,7 @@ def test_next_action_done_plan(initialized_workspace: Path, invoke) -> None:
+     payload = json.loads(result.stdout)
+     assert payload["ok"] is True
+     assert payload["result"]["next_item"] == "handoff_ready"
++    _assert_next_action_contract(payload["result"])
+     assert payload["result"]["plan_id"] == "plan-0001"
+
+
+@@ -302,7 +365,7 @@ def test_next_action_answer_required_question_surfaces_first_one(
+     from tests.test_plan_status import _fill_required_components
+
+     _enable_planning_interview(initialized_workspace)
+-    invoke(
++    created = invoke(
+         initialized_workspace,
+         "plan",
+         "create",
+@@ -311,26 +374,82 @@ def test_next_action_answer_required_question_surfaces_first_one(
+         "--request",
+         "Please plan feature A.",
+     )
++    assert created.exit_code == 0, created.stdout
+     _fill_required_components(initialized_workspace, invoke)
+-    invoke(
++    questions = invoke(
+         initialized_workspace,
+         "plan",
+         "component",
+         "set",
+         "open_questions",
+         "--text",
+-        "- [ ] REQUIRED: Should the new command preserve the existing output format?\n"
+-        "- [ ] REQUIRED: Should migration be backward-compatible?",
++        "- [ ] REQUIRED(scope): Should the new command preserve the "
++        "existing output format?\n"
++        "- [ ] REQUIRED(tests): Should migration be backward-compatible?",
+     )
++    assert questions.exit_code == 0, questions.stdout
+
+-    result = invoke(initialized_workspace, "--json", "next-action")
+-    payload = json.loads(result.stdout)
+-    assert payload["result"]["next_item"] == "answer_required_question"
++    first = invoke(initialized_workspace, "--json", "next-action")
++    first_payload = json.loads(first.stdout)
++    assert first_payload["result"]["next_item"] == "answer_required_question"
++    assert first_payload["result"]["question"] == (
++        "Should the new command preserve the existing output format?"
++    )
++    _assert_next_action_contract(first_payload["result"])
++    assert first_payload["result"]["prompt_profile"]["active"] is True
++
++    answered = invoke(
++        initialized_workspace,
++        "plan",
++        "question",
++        "answer",
++        "--plan",
++        "plan-0001",
++        "--topic",
++        "scope",
++        "--answer",
++        "Keep the scope minimal.",
++    )
++    assert answered.exit_code == 0, answered.stdout
++
++    stored = invoke(
++        initialized_workspace,
++        "plan",
++        "component",
++        "show",
++        "open_questions",
++        "--plan",
++        "plan-0001",
++    )
++    assert stored.exit_code == 0, stored.stdout
+     assert (
+-        payload["result"]["question"]
+-        == "Should the new command preserve the existing output format?"
++        "- [x] REQUIRED(scope): Should the new command preserve the "
++        "existing output format? "
++        "Answer: Keep the scope minimal."
++    ) in stored.stdout
++
++    following = invoke(initialized_workspace, "--json", "next-action")
++    following_payload = json.loads(following.stdout)
++    assert following_payload["result"]["next_item"] == "answer_required_question"
++    assert following_payload["result"]["question"] == (
++        "Should migration be backward-compatible?"
+     )
+-    assert payload["result"]["prompt_profile"]["active"] is True
++    _assert_next_action_contract(following_payload["result"])
++
++    duplicate = invoke(
++        initialized_workspace,
++        "plan",
++        "question",
++        "answer",
++        "--plan",
++        "plan-0001",
++        "--topic",
++        "scope",
++        "--answer",
++        "Duplicate answer.",
++    )
++    assert duplicate.exit_code != 0
++    assert "No unresolved REQUIRED(scope) question" in duplicate.stdout
+
+
+ def test_next_action_triggered_profile_without_trigger_is_normal(
+@@ -341,7 +460,10 @@ def test_next_action_triggered_profile_without_trigger_is_normal(
+     from tests.test_plan_status import _fill_required_components
+
+     _enable_planning_interview(
+-        initialized_workspace, activation="triggered", phrases=["grill me"]
++        initialized_workspace,
++        activation="triggered",
++        phrases=["grill me"],
++        topics=[],
+     )
+     invoke(
+         initialized_workspace,
+@@ -357,6 +479,7 @@ def test_next_action_triggered_profile_without_trigger_is_normal(
+     result = invoke(initialized_workspace, "--json", "next-action")
+     payload = json.loads(result.stdout)
+     assert payload["result"]["next_item"] == "mark_done_after_human_approval"
++    _assert_next_action_contract(payload["result"])
+     profile = payload["result"]["prompt_profile"]
+     assert profile["enabled"] is True
+     assert profile["active"] is False
+@@ -381,7 +504,7 @@ def test_next_action_fill_component_beats_ask_plan_question(
+
+     result = invoke(initialized_workspace, "--json", "next-action")
+     payload = json.loads(result.stdout)
+-    assert payload["result"]["next_item"] == "fill_component"
++    assert payload["result"]["next_item"] == "fill_components"
+
+
+ def _enable_planning_workshop_with_topics(
+@@ -404,6 +527,53 @@ def _enable_planning_workshop_with_topics(
+     )
+
+
++def test_next_action_infers_exact_legacy_answer_topic(
++    initialized_workspace: Path, invoke
++) -> None:
++    import json
++
++    from tests.test_plan_status import _fill_required_components
++
++    _enable_planning_workshop_with_topics(
++        initialized_workspace,
++        topics=["scope", "tests"],
++    )
++    created = invoke(
++        initialized_workspace,
++        "plan",
++        "create",
++        "--title",
++        "Feature A",
++        "--request",
++        "Please plan feature A.",
++    )
++    assert created.exit_code == 0, created.stdout
++    _fill_required_components(initialized_workspace, invoke)
++
++    first = invoke(initialized_workspace, "--json", "next-action")
++    first_payload = json.loads(first.stdout)
++    assert first_payload["result"]["topic"] == "scope"
++    exact_legacy_answer = (
++        f"- [x] REQUIRED: {first_payload['result']['question']} "
++        "Answer: Keep the implementation minimal."
++    )
++    saved = invoke(
++        initialized_workspace,
++        "plan",
++        "component",
++        "set",
++        "open_questions",
++        "--text",
++        exact_legacy_answer,
++    )
++    assert saved.exit_code == 0, saved.stdout
++
++    following = invoke(initialized_workspace, "--json", "next-action")
++    following_payload = json.loads(following.stdout)
++    assert following_payload["result"]["next_item"] == "ask_plan_question"
++    assert following_payload["result"]["topic"] == "tests"
++
++
+ def test_next_action_surfaces_first_required_topic_question(
+     initialized_workspace: Path, invoke
+ ) -> None:
+@@ -429,6 +599,7 @@ def test_next_action_surfaces_first_required_topic_question(
+     result = invoke(initialized_workspace, "--json", "next-action")
+     payload = json.loads(result.stdout)
+     res = payload["result"]
++    _assert_next_action_contract(res)
+     assert res["next_item"] == "ask_plan_question"
+     assert res["topic"] == "scope"
+     assert res.get("question")
+@@ -471,6 +642,7 @@ def test_next_action_advances_after_topic_resolved(
+     result = invoke(initialized_workspace, "--json", "next-action")
+     payload = json.loads(result.stdout)
+     res = payload["result"]
++    _assert_next_action_contract(res)
+     assert res["next_item"] == "ask_plan_question"
+     assert res["topic"] == "tests"
+     assert res["questions_remaining_count"] == 1
+@@ -510,13 +682,14 @@ def test_next_action_stops_asking_once_topics_resolved(
+     result = invoke(initialized_workspace, "--json", "next-action")
+     payload = json.loads(result.stdout)
+     res = payload["result"]
++    _assert_next_action_contract(res)
+     # Topic queue exhausted and not in done state -> mark-done readiness.
+     assert res["next_item"] in {
+         "mark_done_after_human_approval",
+         "fix_validation",
+         "handoff_ready",
+     }
+-    assert "topic" not in res
++    assert res["topic"] is None
+
+
+ def test_next_action_topic_queue_beats_generic_ask(
+@@ -542,5 +715,341 @@ def test_next_action_topic_queue_beats_generic_ask(
+     result = invoke(initialized_workspace, "--json", "next-action")
+     payload = json.loads(result.stdout)
+     res = payload["result"]
++    _assert_next_action_contract(res)
+     assert res["next_item"] == "ask_plan_question"
+-    assert "topic" not in res
++    assert res["topic"] is None
++
++
++def _execute_generated_command(workspace: Path, command: str, invoke):
++    import shlex
++
++    parts = shlex.split(command)
++    assert parts[0] == "planledger"
++    result = invoke(workspace, *parts[1:])
++    assert result.exit_code == 0, result.stdout
++    return result
++
++
++def _contract_plan_component_values() -> dict[str, str]:
++    return {
++        "summary": "Summary text.",
++        "context": "Repository context.",
++        "approach": "Recommended approach.",
++        "todo_items": (
++            "### TODO-001: Implement the feature\n\n"
++            "**Target files**\n\n"
++            "- `planledger/storage.py`\n\n"
++            "**Acceptance criteria**\n\n"
++            "- [ ] Feature works.\n\n"
++            "**Validation**\n\n"
++            "- `python -m pytest -q`"
++        ),
++        "target_files": "- `planledger/storage.py` storage changes.",
++        "validation": "Run `python -m pytest -q`.",
++        "risks": "- Risk: scope creep. Mitigation: keep changes focused.",
++    }
++
++
++def _install_contract_input_reader(monkeypatch) -> None:
++    from planledger import cli as cli_module
++
++    values = _contract_plan_component_values()
++    values["request"] = "Please implement the CLI contract exercise."
++    values["examples"] = (
++        "### EXAMPLE-001: Add an example\n"
++        "Given a prepared workshop\n"
++        "When the example is recorded\n"
++        "Then the workshop can be shaped."
++    )
++
++    def read_contract_input(
++        text=None,
++        file_path=None,
++        *,
++        stdin: bool = False,
++        text_option: str = "--text",
++        file_option: str = "--file",
++        stdin_option: str = "--stdin",
++    ):
++        if text is not None:
++            return text
++        if file_path is not None:
++            return values.get(Path(file_path).stem, "Contract test content.")
++        return ""
++
++    monkeypatch.setattr(cli_module, "read_input_text", read_contract_input)
++
++
++def _disable_contract_prompt_profile(workspace: Path) -> None:
++    from tests.conftest import configure_prompt_profile
++
++    configure_prompt_profile(
++        workspace,
++        enabled=False,
++        activation="never",
++        required_question_topics=[],
++    )
++
++
++def test_generated_plan_commands_execute_through_cli(
++    tmp_path: Path, invoke, runner, monkeypatch
++) -> None:
++    from planledger.ledgercore_backend import initialize_planledger_external_store
++    from planledger.project_context import load_workspace
++    from planledger.storage import compute_next_action
++
++    project = tmp_path / "project"
++    project.mkdir()
++    external_store = tmp_path / "ledger"
++    external_store.mkdir()
++    initialize_planledger_external_store(external_store)
++
++    action = compute_next_action(None)
++    assert action["next_item"] == "init"
++    _assert_next_action_contract(action)
++    _execute_generated_command(project, action["next_command"], invoke)
++    _disable_contract_prompt_profile(project)
++    _install_contract_input_reader(monkeypatch)
++
++    action = compute_next_action(load_workspace(project))
++    assert action["next_item"] == "create_plan"
++    _assert_next_action_contract(action)
++    _execute_generated_command(project, action["next_command"], invoke)
++
++    action = compute_next_action(load_workspace(project))
++    assert action["next_item"] == "fill_components"
++    _assert_next_action_contract(action)
++    assert set(action["missing_required_components"]) == set(
++        _contract_plan_component_values()
++    )
++    command = action["next_command"]
++    assert command == "planledger plan apply --file -"
++
++    import shlex
++
++    import yaml
++
++    from planledger.cli import app
++
++    bundle = {
++        "schema": "planledger.structured_plan.v1",
++        "operation": "update",
++        "plan_id": "plan-0001",
++        "reason": "Populate required components in one batch.",
++        "components": _contract_plan_component_values(),
++    }
++    result = runner.invoke(
++        app,
++        ["--cwd", str(project), *shlex.split(command)[1:]],
++        input=yaml.safe_dump(bundle, sort_keys=False),
++    )
++    assert result.exit_code == 0, result.stdout
++    action = compute_next_action(load_workspace(project))
++    _assert_next_action_contract(action)
++    assert action["missing_required_components"] == []
++
++    assert action["next_item"] == "mark_done_after_human_approval"
++    _assert_next_action_contract(action)
++    _execute_generated_command(project, action["next_command"], invoke)
++
++    action = compute_next_action(load_workspace(project))
++    assert action["next_item"] == "handoff_ready"
++    _assert_next_action_contract(action)
++    rendered = _execute_generated_command(project, action["next_command"], invoke)
++    assert "plan-0001" in rendered.stdout
++
++
++def test_generated_workshop_commands_execute_through_cli(
++    initialized_workspace: Path, invoke, monkeypatch
++) -> None:
++    from planledger.project_context import load_workspace
++    from planledger.storage import compute_next_action
++
++    _disable_contract_prompt_profile(initialized_workspace)
++    _install_contract_input_reader(monkeypatch)
++    created = invoke(
++        initialized_workspace,
++        "workshop",
++        "create",
++        "--title",
++        "Contract workshop",
++        "--request",
++        "Build a contract test.",
++        "--status",
++        "exploring",
++    )
++    assert created.exit_code == 0, created.stdout
++
++    action = compute_next_action(load_workspace(initialized_workspace))
++    assert action["next_item"] == "add_concrete_example"
++    _assert_next_action_contract(action)
++    _execute_generated_command(initialized_workspace, action["next_command"], invoke)
++
++    workshop_values = {
++        "story": "A user needs the behavior to be testable.",
++        "decisions": "Use the existing CLI for the workflow.",
++        "scope": (
++            "# In scope\n- Execute generated commands.\n\n"
++            "# Out of scope\n- Other projects."
++        ),
++        "acceptance_scenarios": (
++            "### SCENARIO-001: Execute a generated command\n"
++            "Given a valid workshop\n"
++            "When the command is run\n"
++            "Then the workflow advances."
++        ),
++    }
++    for component, content in workshop_values.items():
++        result = invoke(
++            initialized_workspace,
++            "workshop",
++            "component",
++            "set",
++            component,
++            "--workshop",
++            "workshop-0001",
++            "--text",
++            content,
++        )
++        assert result.exit_code == 0, result.stdout
++
++    action = compute_next_action(load_workspace(initialized_workspace))
++    assert action["next_item"] == "mark_workshop_shaped"
++    _assert_next_action_contract(action)
++    _execute_generated_command(initialized_workspace, action["next_command"], invoke)
++
++    action = compute_next_action(load_workspace(initialized_workspace))
++    assert action["next_item"] == "create_plan_from_workshop"
++    _assert_next_action_contract(action)
++    _execute_generated_command(initialized_workspace, action["next_command"], invoke)
++    action = compute_next_action(load_workspace(initialized_workspace))
++    assert action["plan_id"] == "plan-0001"
++    _assert_next_action_contract(action)
++
++
++def test_generated_validation_command_executes_through_cli(
++    initialized_workspace: Path, invoke
++) -> None:
++    from planledger.project_context import load_workspace
++    from planledger.storage import compute_next_action
++
++    _disable_contract_prompt_profile(initialized_workspace)
++    create = invoke(
++        initialized_workspace,
++        "plan",
++        "create",
++        "--title",
++        "Invalid handoff",
++        "--request",
++        "Test validation remediation.",
++    )
++    assert create.exit_code == 0, create.stdout
++
++    from tests.test_plan_status import _fill_required_components
++
++    _fill_required_components(initialized_workspace, invoke)
++    invalid = invoke(
++        initialized_workspace,
++        "plan",
++        "component",
++        "set",
++        "todo_items",
++        "--text",
++        "Not a structured task list.",
++    )
++    assert invalid.exit_code == 0, invalid.stdout
++
++    from planledger.storage import _write_plan_metadata, load_plan
++
++    plan = load_plan(load_workspace(initialized_workspace), "plan-0001")
++    plan.metadata["status"] = "done"
++    _write_plan_metadata(plan)
++
++    action = compute_next_action(load_workspace(initialized_workspace))
++    assert action["next_item"] == "fix_validation"
++    _assert_next_action_contract(action)
++    result = _execute_generated_command(
++        initialized_workspace, action["next_command"], invoke
++    )
++    assert "todo-001" in result.stdout.lower()
++
++
++def test_generated_plan_list_command_executes_when_plan_is_unspecified(
++    initialized_workspace: Path, invoke
++) -> None:
++    from planledger.project_context import load_workspace
++    from planledger.storage import compute_next_action, save_storage_data, storage_data
++
++    _disable_contract_prompt_profile(initialized_workspace)
++    for index in range(2):
++        created = invoke(
++            initialized_workspace,
++            "plan",
++            "create",
++            "--title",
++            f"Plan {index + 1}",
++            "--request",
++            f"Request {index + 1}.",
++        )
++        assert created.exit_code == 0, created.stdout
++
++    workspace = load_workspace(initialized_workspace)
++    data = storage_data(workspace)
++    data["active_plan_id"] = None
++    save_storage_data(workspace, data)
++
++    action = compute_next_action(load_workspace(initialized_workspace))
++    assert action["next_item"] == "specify_plan"
++    _assert_next_action_contract(action)
++    result = _execute_generated_command(
++        initialized_workspace, action["next_command"], invoke
++    )
++    assert "plan-0001" in result.stdout
++    assert "plan-0002" in result.stdout
++
++
++def test_workshop_question_states_expose_common_schema(
++    initialized_workspace: Path, invoke
++) -> None:
++    from planledger.project_context import load_workspace
++    from planledger.storage import compute_next_action
++
++    _enable_planning_interview(
++        initialized_workspace,
++        activation="always",
++        topics=[],
++    )
++    created = invoke(
++        initialized_workspace,
++        "workshop",
++        "create",
++        "--title",
++        "Question contract",
++        "--request",
++        "Check workshop question states.",
++        "--status",
++        "exploring",
++    )
++    assert created.exit_code == 0, created.stdout
++
++    action = compute_next_action(load_workspace(initialized_workspace))
++    assert action["next_item"] == "ask_workshop_question"
++    _assert_next_action_contract(action)
++
++    saved = invoke(
++        initialized_workspace,
++        "workshop",
++        "component",
++        "set",
++        "open_questions",
++        "--workshop",
++        "workshop-0001",
++        "--text",
++        "- [ ] REQUIRED(scope): What remains uncertain?",
++    )
++    assert saved.exit_code == 0, saved.stdout
++
++    action = compute_next_action(load_workspace(initialized_workspace))
++    assert action["next_item"] == "answer_required_workshop_question"
++    assert action["topic"] == "scope"
++    _assert_next_action_contract(action)
+diff --git a/tests/test_plan_build.py b/tests/test_plan_build.py
+index 14cd342..d2262f2 100644
+--- a/tests/test_plan_build.py
++++ b/tests/test_plan_build.py
+@@ -65,6 +65,70 @@ def test_build_is_deterministic_and_standalone(
+     assert before_version == after_version
+
+
++def test_build_separates_decisions_from_open_questions(
++    initialized_workspace: Path, invoke
++) -> None:
++    create = invoke(
++        initialized_workspace,
++        "plan",
++        "create",
++        "--title",
++        "Question rendering",
++        "--request",
++        "Render answered and open questions separately.",
++    )
++    assert create.exit_code == 0, create.stdout
++    _fill_required_components(initialized_workspace, invoke)
++
++    questions = (
++        "- [x] REQUIRED(scope): What is in scope? Answer: minimal path.\n"
++        "- [x] DECIDED: Which parser should we use? Answer: use the existing parser.\n"
++        "- [ ] OPTIONAL: Should the output be colored?\n"
++        "- [ ] DEFERRED: Should performance be revisited later?\n"
++        "- [ ] REQUIRED(rollback): What is the repair path?"
++    )
++    saved = invoke(
++        initialized_workspace,
++        "plan",
++        "component",
++        "set",
++        "open_questions",
++        "--text",
++        questions,
++    )
++    assert saved.exit_code == 0, saved.stdout
++
++    rendered = invoke(
++        initialized_workspace,
++        "plan",
++        "build",
++        "plan-0001",
++        "--print",
++    )
++    assert rendered.exit_code == 0, rendered.stdout
++    markdown = rendered.stdout
++    decisions_start = markdown.index("## Decisions")
++    open_questions_start = markdown.index("## Open questions")
++    decisions_section = markdown[decisions_start:open_questions_start]
++    open_questions_section = markdown[open_questions_start:]
++
++    assert decisions_start < open_questions_start
++    assert (
++        "REQUIRED(scope): What is in scope? Answer: minimal path." in decisions_section
++    )
++    assert (
++        "DECIDED: Which parser should we use? Answer: use the existing parser."
++        in decisions_section
++    )
++    assert "OPTIONAL: Should the output be colored?" in open_questions_section
++    assert "DEFERRED: Should performance be revisited later?" in open_questions_section
++    assert "REQUIRED(rollback): What is the repair path?" in open_questions_section
++    assert (
++        "REQUIRED(scope): What is in scope? Answer: minimal path."
++        not in open_questions_section
++    )
++
++
+ def test_build_uses_active_plan(initialized_workspace: Path, invoke) -> None:
+     invoke(
+         initialized_workspace,
+@@ -258,6 +322,10 @@ def test_render_compatibility_flags_include_request_and_history(
+ def test_implementation_brief_workflow_exports_standalone_sections(
+     initialized_workspace: Path, invoke, tmp_path: Path
+ ) -> None:
++    from tests.conftest import configure_prompt_profile
++
++    configure_prompt_profile(initialized_workspace, required_question_topics=[])
++
+     created = invoke(
+         initialized_workspace,
+         "plan",
+diff --git a/tests/test_plan_bundle.py b/tests/test_plan_bundle.py
+index 8c21405..eafb278 100644
+--- a/tests/test_plan_bundle.py
++++ b/tests/test_plan_bundle.py
+@@ -1,8 +1,10 @@
+ from __future__ import annotations
+
+ import json
++import re
+ from pathlib import Path
+
++from planledger.bundle import load_bundle, validate_structured_plan_bundle
+ from planledger.cli import app
+ from planledger.storage import initialize_project, load_component_content, load_plan
+
+@@ -157,6 +159,28 @@ def test_plan_apply_reads_bundle_from_stdin(tmp_path: Path, runner) -> None:
+         / "10-executive-verdict.md"
+     ).read_text() == "Created through stdin bundle."
+
++    yaml_update = """\
++schema: planledger.structured_plan.v1
++operation: update
++plan_id: plan-0001
++reason: Update the stdin-created plan.
++components:
++  summary: |
++    Updated through YAML stdin.
++    This is the second line.
++"""
++    yaml_apply = runner.invoke(
++        app,
++        ["--cwd", str(tmp_path), "plan", "apply", "--file", "-"],
++        input=yaml_update,
++    )
++    assert yaml_apply.exit_code == 0, yaml_apply.stdout
++    updated_plan = load_plan(ws, "plan-0001")
++    assert (
++        load_component_content(updated_plan, "summary")
++        == "Updated through YAML stdin.\nThis is the second line.\n"
++    )
++
+
+ def test_bundle_update_accepts_global_ref_and_dry_run_returns_derived_ref(
+     tmp_path: Path,
+@@ -219,3 +243,171 @@ def test_bundle_update_rejects_foreign_ref(tmp_path: Path, invoke_json) -> None:
+
+     assert result.exit_code != 0
+     assert payload["error"]["code"] == "invalid_bundle"
++
++
++def test_yaml_bundle_update_preserves_multiline_values(tmp_path: Path, invoke) -> None:
++    workspace = initialize_project(tmp_path, "Test Project", create_sibling_store=True)
++    created = invoke(
++        tmp_path,
++        "plan",
++        "create",
++        "--title",
++        "YAML update",
++        "--request",
++        "Create a plan for YAML testing.",
++    )
++    assert created.exit_code == 0, created.stdout
++
++    bundle_path = tmp_path / "update.yaml"
++    bundle_path.write_text(
++        """schema: planledger.structured_plan.v1
++operation: update
++plan_id: plan-0001
++reason: Preserve multiline component values.
++components:
++  summary: |
++    First summary line.
++    Second summary line.
++  context: >
++    Folded context line
++    continues here.
++""",
++        encoding="utf-8",
++    )
++    updated = invoke(tmp_path, "plan", "apply", "--file", str(bundle_path))
++    assert updated.exit_code == 0, updated.stdout
++
++    plan = load_plan(workspace, "plan-0001")
++    assert load_component_content(plan, "summary") == (
++        "First summary line.\nSecond summary line.\n"
++    )
++    assert load_component_content(plan, "context") == (
++        "Folded context line continues here.\n"
++    )
++
++
++def test_load_bundle_uses_json_then_yaml_for_unknown_extensions(tmp_path: Path) -> None:
++    path = tmp_path / "bundle.data"
++    json_bundle = {
++        "schema": "planledger.structured_plan.v1",
++        "operation": "update",
++        "plan_id": "plan-0001",
++        "reason": "JSON remains supported.",
++    }
++    path.write_text(json.dumps(json_bundle), encoding="utf-8")
++    assert load_bundle(path) == json_bundle
++
++    path.write_text(
++        """schema: planledger.structured_plan.v1
++operation: update
++plan_id: plan-0001
++reason: YAML fallback.
++components:
++  summary: |
++    YAML first line.
++    YAML second line.
++""",
++        encoding="utf-8",
++    )
++    loaded = load_bundle(path)
++    assert loaded["components"]["summary"] == ("YAML first line.\nYAML second line.\n")
++
++    yml_path = tmp_path / "bundle.yml"
++    yml_path.write_text(
++        "schema: planledger.structured_plan.v1\n"
++        "operation: update\n"
++        "plan_id: plan-0001\n"
++        "reason: Test yml extension.\n",
++        encoding="utf-8",
++    )
++    assert load_bundle(yml_path)["reason"] == "Test yml extension."
++
++
++def test_malformed_yaml_bundle_has_a_clear_error(
++    initialized_workspace: Path, invoke_json, tmp_path: Path
++) -> None:
++    bundle_path = tmp_path / "malformed.yaml"
++    bundle_path.write_text("schema: [unterminated\n", encoding="utf-8")
++
++    result, payload = invoke_json(
++        initialized_workspace,
++        "plan",
++        "apply",
++        "--file",
++        str(bundle_path),
++        "--dry-run",
++    )
++    assert result.exit_code != 0
++    assert payload["error"]["code"] == "invalid_bundle"
++    assert "Bundle is not valid YAML" in payload["error"]["message"]
++
++
++def test_bundle_update_requires_a_reason(
++    initialized_workspace: Path, invoke, invoke_json, tmp_path: Path
++) -> None:
++    created = invoke(
++        initialized_workspace,
++        "plan",
++        "create",
++        "--title",
++        "Reason validation",
++        "--request",
++        "Create a plan for reason validation.",
++    )
++    assert created.exit_code == 0, created.stdout
++
++    bundle_path = tmp_path / "missing-reason.yaml"
++    bundle_path.write_text(
++        """schema: planledger.structured_plan.v1
++operation: update
++plan_id: plan-0001
++components:
++  summary: An update without a reason.
++""",
++        encoding="utf-8",
++    )
++    result, payload = invoke_json(
++        initialized_workspace,
++        "plan",
++        "apply",
++        "--file",
++        str(bundle_path),
++        "--dry-run",
++    )
++    assert result.exit_code != 0
++    assert payload["error"]["code"] == "invalid_bundle"
++    assert "Update bundles require reason." in payload["error"]["remediation"]
++
++
++def test_readme_and_cli_bundle_examples_parse_with_production_loader(
++    tmp_path: Path,
++) -> None:
++    repository = Path(__file__).parents[1]
++    documentation = {
++        repository / "README.md": re.compile(
++            r"cat <<'(?P<format>JSON|YAML)' \| planledger plan apply --file "
++            r"-(?: --dry-run)?\n"
++            r"(?P<body>.*?)\n(?P=format)\b",
++            re.DOTALL,
++        ),
++        repository / "docs" / "cli.md": re.compile(
++            r"```(?P<format>json|yaml)\s*\n(?P<body>.*?)\n```",
++            re.DOTALL | re.IGNORECASE,
++        ),
++    }
++    examples: list[tuple[str, str]] = []
++    for path, pattern in documentation.items():
++        content = path.read_text(encoding="utf-8")
++        for match in pattern.finditer(content):
++            body = match.group("body")
++            if "planledger.structured_plan.v1" in body:
++                examples.append((match.group("format").lower(), body))
++
++    assert len(examples) >= 4
++    for index, (format_name, content) in enumerate(examples):
++        bundle_path = tmp_path / f"documented-{index}.{format_name}"
++        bundle_path.write_text(content, encoding="utf-8")
++        bundle = load_bundle(bundle_path)
++        assert bundle["operation"] == "update"
++        assert bundle["reason"].strip()
++        assert validate_structured_plan_bundle(bundle) == []
+diff --git a/tests/test_plan_guardrails.py b/tests/test_plan_guardrails.py
+index 77dfb54..581e9bf 100644
+--- a/tests/test_plan_guardrails.py
++++ b/tests/test_plan_guardrails.py
+@@ -4,6 +4,7 @@ from pathlib import Path
+
+ from planledger.guardrails import (
+     count_resolved_required_questions,
++    infer_untagged_resolved_required_question_topics,
+     resolved_required_question_topics,
+     unresolved_required_question_topics,
+     unresolved_required_questions,
+@@ -37,7 +38,8 @@ def _valid_contents() -> dict[str, str]:
+             "- `python -m pytest tests/test_plan_bundle.py -q`"
+         ),
+         "target_files": (
+-            "- [`planledger/storage.py`](planledger/storage.py) — validation wiring."
++            "- [`planledger/storage.py`](planledger/storage.py) — validation wiring.\n"
++            "- [`planledger/bundle.py`](planledger/bundle.py) — bundle updates."
+         ),
+         "validation": "- `python -m pytest tests/test_plan_guardrails.py -q`",
+         "risks": (
+@@ -52,6 +54,32 @@ def test_valid_handoff_passes() -> None:
+     assert errors == []
+
+
++def test_done_rejects_duplicate_todo_identifiers() -> None:
++    contents = _valid_contents()
++    contents["todo_items"] = contents["todo_items"].replace("TODO-002", "TODO-001", 1)
++    errors = validate_handoff_contents(contents)
++    assert any("duplicate identifiers" in error for error in errors)
++
++
++def test_done_rejects_out_of_order_todo_identifiers() -> None:
++    contents = _valid_contents()
++    todo_items = contents["todo_items"]
++    todo_items = todo_items.replace("TODO-001", "TODO-003", 1)
++    todo_items = todo_items.replace("TODO-002", "TODO-001", 1)
++    contents["todo_items"] = todo_items.replace("TODO-003", "TODO-002", 1)
++    errors = validate_handoff_contents(contents)
++    assert any("monotonically increasing order" in error for error in errors)
++
++
++def test_done_rejects_todo_target_missing_from_global_targets() -> None:
++    contents = _valid_contents()
++    contents["target_files"] = "- [`planledger/storage.py`](planledger/storage.py)"
++    errors = validate_handoff_contents(contents)
++    assert any(
++        "planledger/bundle.py" in error and "not listed" in error for error in errors
++    )
++
++
+ def test_done_rejects_missing_todo_items() -> None:
+     contents = _valid_contents()
+     contents["todo_items"] = ""
+@@ -192,11 +220,36 @@ def test_done_accepts_empty_open_questions() -> None:
+
+ def test_done_accepts_non_required_open_questions() -> None:
+     contents = _valid_contents()
+-    contents["open_questions"] = "- [ ] Should we use asyncio?"
++    contents["open_questions"] = (
++        "- [ ] OPTIONAL: Should we use asyncio?\n"
++        "- [ ] DEFERRED: Should we revisit this later?"
++    )
+     errors = validate_handoff_contents(contents)
+     assert not any("unresolved required questions" in e for e in errors)
+
+
++def test_done_rejects_unchecked_unclassified_questions() -> None:
++    contents = _valid_contents()
++    contents["open_questions"] = "- [ ] Should we use asyncio?"
++    errors = validate_handoff_contents(contents)
++    assert any("unchecked unclassified questions" in error for error in errors)
++
++
++def test_done_accepts_checked_decided_question() -> None:
++    contents = _valid_contents()
++    contents["open_questions"] = (
++        "- [x] DECIDED: Should we use asyncio? Answer: no, keep it synchronous."
++    )
++    assert validate_handoff_contents(contents) == []
++
++
++def test_done_rejects_unchecked_decided_question() -> None:
++    contents = _valid_contents()
++    contents["open_questions"] = "- [ ] DECIDED: Should we use asyncio?"
++    errors = validate_handoff_contents(contents)
++    assert any("unchecked DECIDED question" in error for error in errors)
++
++
+ def test_done_rejects_missing_todo_items_cli(
+     initialized_workspace: Path, invoke
+ ) -> None:
+@@ -295,6 +348,9 @@ def test_done_rejects_todo_without_acceptance_criteria_cli(
+ def test_done_accepts_complete_handoff_plan_cli(
+     initialized_workspace: Path, invoke
+ ) -> None:
++    from tests.conftest import configure_prompt_profile
++
++    configure_prompt_profile(initialized_workspace, required_question_topics=[])
+     create = invoke(
+         initialized_workspace,
+         "plan",
+@@ -322,6 +378,49 @@ def test_done_accepts_complete_handoff_plan_cli(
+     assert done.exit_code == 0, done.stdout
+
+
++def test_done_rejects_unclassified_open_question_cli(
++    initialized_workspace: Path, invoke
++) -> None:
++    from tests.conftest import configure_prompt_profile
++    from tests.test_plan_status import _fill_required_components
++
++    configure_prompt_profile(initialized_workspace, required_question_topics=[])
++    created = invoke(
++        initialized_workspace,
++        "plan",
++        "create",
++        "--title",
++        "Unclassified question",
++        "--request",
++        "Create a handoff with an unchecked question.",
++    )
++    assert created.exit_code == 0, created.stdout
++    _fill_required_components(initialized_workspace, invoke)
++
++    saved = invoke(
++        initialized_workspace,
++        "plan",
++        "component",
++        "set",
++        "open_questions",
++        "--text",
++        "- [ ] Should we use asyncio?",
++    )
++    assert saved.exit_code == 0, saved.stdout
++
++    done = invoke(
++        initialized_workspace,
++        "plan",
++        "status",
++        "plan-0001",
++        "done",
++        "--reason",
++        "Ready for handoff.",
++    )
++    assert done.exit_code != 0
++    assert "unchecked unclassified questions" in done.stdout
++
++
+ def test_min_resolved_required_questions_blocks_done_until_resolved(
+     initialized_workspace: Path, invoke
+ ) -> None:
+@@ -398,6 +497,33 @@ def test_required_question_regex_accepts_topic_tags() -> None:
+     assert resolved_required_question_topics(text) == {"tests"}
+
+
++def test_legacy_answer_topic_inference_requires_exact_match() -> None:
++    inferred = infer_untagged_resolved_required_question_topics(
++        "- [x] REQUIRED: Which API should remain stable? Answer: v2.\n",
++        {"scope": "Which API should remain stable?"},
++    )
++    assert inferred == {"scope"}
++
++
++def test_legacy_answer_topic_inference_ignores_nonmatching_question() -> None:
++    inferred = infer_untagged_resolved_required_question_topics(
++        "- [x] REQUIRED: Which API should change? Answer: v2.\n",
++        {"scope": "Which API should remain stable?"},
++    )
++    assert inferred == set()
++
++
++def test_legacy_answer_topic_inference_ignores_ambiguous_match() -> None:
++    inferred = infer_untagged_resolved_required_question_topics(
++        "- [x] REQUIRED: Which API should remain stable? Answer: v2.\n",
++        {
++            "scope": "Which API should remain stable?",
++            "tests": "Which API should remain stable?",
++        },
++    )
++    assert inferred == set()
++
++
+ def test_topic_tagged_required_questions_still_block_done() -> None:
+     contents = _valid_contents()
+     contents["open_questions"] = "- [ ] REQUIRED(scope): Should we limit scope?"
+@@ -443,3 +569,104 @@ def test_done_rejects_todo_validation_without_command() -> None:
+
+     errors = validate_handoff_contents(contents)
+     assert any("validation command" in error for error in errors)
++
++
++def test_done_gate_names_each_missing_required_topic(
++    initialized_workspace: Path, invoke
++) -> None:
++    from tests.conftest import configure_prompt_profile
++    from tests.test_plan_status import _fill_required_components
++
++    configure_prompt_profile(
++        initialized_workspace,
++        name="planning_workshop",
++        enabled=True,
++        activation="always",
++        required_question_topics=["scope", "tests", "rollback"],
++        min_resolved_required_questions_before_done=2,
++    )
++    created = invoke(
++        initialized_workspace,
++        "plan",
++        "create",
++        "--title",
++        "Topic-gated plan",
++        "--request",
++        "Please verify required topic gates.",
++    )
++    assert created.exit_code == 0, created.stdout
++    _fill_required_components(initialized_workspace, invoke)
++    answered_scope = invoke(
++        initialized_workspace,
++        "plan",
++        "component",
++        "set",
++        "open_questions",
++        "--text",
++        "- [x] REQUIRED(scope): What is in scope? Answer: Minimal path.",
++    )
++    assert answered_scope.exit_code == 0, answered_scope.stdout
++
++    done = invoke(
++        initialized_workspace,
++        "plan",
++        "status",
++        "plan-0001",
++        "done",
++        "--reason",
++        "Ready for handoff.",
++    )
++    assert done.exit_code != 0
++    assert "tests" in done.stdout
++    assert "rollback" in done.stdout
++    assert "configured required topic(s): tests, rollback" in done.stdout
++    assert "requires 2 resolved required question(s)" in done.stdout
++
++
++def test_done_gate_infers_exact_legacy_answer_for_configured_topic(
++    initialized_workspace: Path, invoke
++) -> None:
++    from planledger.storage import _default_question_for_topic
++    from tests.conftest import configure_prompt_profile
++    from tests.test_plan_status import _fill_required_components
++
++    configure_prompt_profile(
++        initialized_workspace,
++        name="planning_workshop",
++        enabled=True,
++        activation="always",
++        required_question_topics=["scope"],
++    )
++    created = invoke(
++        initialized_workspace,
++        "plan",
++        "create",
++        "--title",
++        "Legacy answer plan",
++        "--request",
++        "Please accept an exact historical answer.",
++    )
++    assert created.exit_code == 0, created.stdout
++    _fill_required_components(initialized_workspace, invoke)
++    legacy_answer = invoke(
++        initialized_workspace,
++        "plan",
++        "component",
++        "set",
++        "open_questions",
++        "--text",
++        f"- [x] REQUIRED: {_default_question_for_topic('scope')} "
++        "Answer: Keep the implementation minimal.",
++    )
++    assert legacy_answer.exit_code == 0, legacy_answer.stdout
++
++    done = invoke(
++        initialized_workspace,
++        "plan",
++        "status",
++        "plan-0001",
++        "done",
++        "--reason",
++        "Ready for handoff.",
++    )
++    assert done.exit_code == 0, done.stdout
+diff --git a/tests/test_plan_status.py b/tests/test_plan_status.py
+index 0a997c1..6f66e59 100644
+--- a/tests/test_plan_status.py
++++ b/tests/test_plan_status.py
+@@ -40,6 +40,12 @@ def _fill_required_components(workspace: Path, invoke) -> None:
+ def test_valid_and_invalid_status_transitions(
+     initialized_workspace: Path, invoke
+ ) -> None:
++    from tests.conftest import configure_prompt_profile
++
++    configure_prompt_profile(
++        initialized_workspace,
++        required_question_topics=[],
++    )
+     create = invoke(
+         initialized_workspace,
+         "plan",
+@@ -258,6 +264,9 @@ def test_plan_no_active_plan_no_selector_fails(
+
+
+ def _create_and_fill_plan(workspace: Path, invoke) -> str:
++    from tests.conftest import configure_prompt_profile
++
++    configure_prompt_profile(workspace, required_question_topics=[])
+     create = invoke(
+         workspace,
+         "plan",
+diff --git a/tests/test_plan_versions.py b/tests/test_plan_versions.py
+index 4d6a739..9fa568c 100644
+--- a/tests/test_plan_versions.py
++++ b/tests/test_plan_versions.py
+@@ -2,6 +2,20 @@ from __future__ import annotations
+
+ from pathlib import Path
+
++import pytest
++
++from planledger import storage
++from planledger.errors import PlanledgerError
++from planledger.plan_store import version_snapshot_dir
++from planledger.project_context import load_workspace
++from planledger.storage import (
++    load_plan,
++    load_workshop,
++    snapshot_version,
++    snapshot_workshop_version,
++)
++from planledger.workshop_store import workshop_version_snapshot_dir
++
+
+ def test_versions_lists_snapshot_directories(
+     initialized_workspace: Path, invoke
+@@ -50,3 +64,97 @@ def test_versions_uses_active_plan(initialized_workspace: Path, invoke) -> None:
+     )
+     assert result.exit_code == 0, result.stdout
+     assert "v0001" in result.stdout
++
++
++def test_plan_and_workshop_snapshot_collisions_preserve_history(
++    initialized_workspace: Path, invoke
++) -> None:
++    plan_result = invoke(
++        initialized_workspace,
++        "plan",
++        "create",
++        "--title",
++        "Snapshot collision",
++        "--request",
++        "Test immutable snapshots.",
++    )
++    workshop_result = invoke(
++        initialized_workspace,
++        "workshop",
++        "create",
++        "--title",
++        "Workshop snapshot collision",
++        "--request",
++        "Test immutable workshop snapshots.",
++    )
++    assert plan_result.exit_code == 0, plan_result.stdout
++    assert workshop_result.exit_code == 0, workshop_result.stdout
++
++    workspace = load_workspace(initialized_workspace)
++    plan = load_plan(workspace, "plan-0001")
++    plan_snapshot = version_snapshot_dir(plan, plan.version)
++    plan_before = {
++        path.relative_to(plan_snapshot): path.read_bytes()
++        for path in plan_snapshot.rglob("*")
++        if path.is_file()
++    }
++
++    with pytest.raises(PlanledgerError) as plan_error:
++        snapshot_version(plan)
++
++    assert plan_error.value.code == "PLANLEDGER_VERSION_COLLISION"
++    assert plan_before == {
++        path.relative_to(plan_snapshot): path.read_bytes()
++        for path in plan_snapshot.rglob("*")
++        if path.is_file()
++    }
++
++    workshop = load_workshop(workspace, "workshop-0001")
++    workshop_snapshot = workshop_version_snapshot_dir(workshop, workshop.version)
++    workshop_before = {
++        path.relative_to(workshop_snapshot): path.read_bytes()
++        for path in workshop_snapshot.rglob("*")
++        if path.is_file()
++    }
++
++    with pytest.raises(PlanledgerError) as workshop_error:
++        snapshot_workshop_version(workshop)
++
++    assert workshop_error.value.code == "PLANLEDGER_VERSION_COLLISION"
++    assert workshop_before == {
++        path.relative_to(workshop_snapshot): path.read_bytes()
++        for path in workshop_snapshot.rglob("*")
++        if path.is_file()
++    }
++
++
++def test_failed_snapshot_copy_cleans_temporary_directory(
++    initialized_workspace: Path, invoke, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    result = invoke(
++        initialized_workspace,
++        "plan",
++        "create",
++        "--title",
++        "Snapshot cleanup",
++        "--request",
++        "Test failed snapshot cleanup.",
++    )
++    assert result.exit_code == 0, result.stdout
++
++    workspace = load_workspace(initialized_workspace)
++    plan = load_plan(workspace, "plan-0001")
++    plan.metadata["version"] = plan.version + 1
++    target = version_snapshot_dir(plan, plan.version)
++    assert not target.exists()
++
++    def fail_manifest_write(_path: Path, _document: dict[str, object]) -> None:
++        raise OSError("injected snapshot failure")
++
++    monkeypatch.setattr(storage, "_write_yaml", fail_manifest_write)
++
++    with pytest.raises(OSError, match="injected snapshot failure"):
++        snapshot_version(plan)
++
++    assert not target.exists()
++    assert list(target.parent.glob(f".{target.name}.tmp-*")) == []
+diff --git a/tests/test_skill_files.py b/tests/test_skill_files.py
+index 1835a8b..60ed77c 100644
+--- a/tests/test_skill_files.py
++++ b/tests/test_skill_files.py
+@@ -205,14 +205,35 @@ def test_skill_documents_planning_interview_profile() -> None:
+         "inspect the repository" in skill_lower
+     )
+     assert "stop and wait for the user" in skill_lower
+-    assert "- [ ] REQUIRED:" in skill
+-    assert "- [x] REQUIRED:" in skill
++    assert "- [ ] REQUIRED(topic):" in skill
++    assert "do not remove or change the `REQUIRED(topic)` tag" in skill
++    assert "OPTIONAL" in skill
++    assert "DEFERRED" in skill
++    assert "DECIDED" in skill
++    assert "planledger plan question answer --plan PLAN_ID" in skill
++    assert "mutations must be sequential" in skill.lower()
++    assert "if needed" in skill.lower()
+     # No separate grilling / planning-interview skill is introduced.
+     assert "skills/grilling" not in skill_lower
+     assert "skills/planning-interview" not in skill_lower
+     assert "skills/design-review" not in skill_lower
+
+
++def test_agent_workflow_documents_batch_mutation_and_question_safety() -> None:
++    workflow = (REPO_ROOT / "docs" / "agent-workflow.md").read_text(encoding="utf-8")
++    workflow_lower = workflow.lower()
++
++    assert "one structured batch update" in workflow_lower
++    assert "do not launch writes" in workflow_lower
++    assert "planledger plan question answer --plan" in workflow
++    assert "required(topic)" in workflow_lower
++    assert "if needed" in workflow_lower
++    assert "operation: update" in workflow
++    assert (
++        "reason: populate repository-backed implementation components" in workflow_lower
++    )
++
++
+ def test_no_separate_planning_interview_skill_directory() -> None:
+     skills_dir = REPO_ROOT / "skills"
+     for name in ("grilling", "planning-interview", "design-review"):
+@@ -227,6 +248,7 @@ def test_skill_documents_next_action_checkpoint_loop() -> None:
+
+     assert "## next-action checkpoint protocol" in skill
+     assert "planledger --json next-action --plan PLAN_ID" in skill
++    assert "fill_components" in skill
+     assert "fill_component" in skill
+     assert "answer_required_question" in skill
+     assert "ask_plan_question" in skill
+@@ -259,12 +281,10 @@ def test_skill_documents_plan_apply_dry_run_policy() -> None:
+     )
+     skill_lower = skill.lower()
+
+-    assert "planledger plan apply --file - --dry-run" in skill
+-    assert "large multi-component updates" in skill_lower
+-    assert "json is hand-written" in skill_lower
+-    assert "small targeted updates" in skill_lower
+-    assert "direct `planledger plan apply --file -` is acceptable" in skill
+-    assert "Do not force temporary files" in skill
++    assert "prefer one structured batch update" in skill_lower
++    assert "bundles accept json and safe yaml" in skill_lower
++    assert "every update requires a non-empty `reason`" in skill_lower
++    assert "use `--dry-run` for a hand-written bundle" in skill_lower
+
+
+ def test_skill_documents_file_driven_review_brief_protocol() -> None:
+diff --git a/tests/test_write_lock.py b/tests/test_write_lock.py
+index 75cf616..3f4c6f0 100644
+--- a/tests/test_write_lock.py
++++ b/tests/test_write_lock.py
+@@ -10,12 +10,18 @@ never removed automatically.
+ from __future__ import annotations
+
+ import json
++import socket
+ from pathlib import Path
++from types import SimpleNamespace
++from typing import cast
+
+ import pytest
+
++import planledger.cli as _cli_module
++import planledger.cli_writes as _cli_writes
+ import planledger.write_lock as _wl_module
+ from planledger.errors import PlanledgerError
++from planledger.models import AppContext, Workspace
+ from planledger.write_lock import (
+     acquire_planledger_write_lock,
+     inspect_write_lock,
+@@ -195,3 +201,222 @@ def test_lock_path_lives_in_planledger_config_dir(tmp_path: Path) -> None:
+     project = _project_root(tmp_path)
+     path = write_lock_path(project)
+     assert path == project / ".ledger" / "planledger" / "write.lock"
++
++
++def test_workspace_mutation_resolves_workspace_under_lock(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    project = _project_root(tmp_path)
++    app_ctx = AppContext(root=project, cwd=None, json_output=False)
++    workspace = cast(
++        Workspace,
++        SimpleNamespace(
++            project_root=project,
++            project_uuid="00000000-0000-4000-8000-000000000007",
++        ),
++    )
++    load_count = 0
++
++    def load(_app_ctx: AppContext):
++        nonlocal load_count
++        load_count += 1
++        if load_count == 2:
++            assert inspect_write_lock(project).held is True
++        return workspace
++
++    monkeypatch.setattr(_cli_writes, "load_workspace", load)
++
++    def mutate(resolved_workspace):
++        assert resolved_workspace is workspace
++        lock = inspect_write_lock(project)
++        assert lock.held is True
++        assert lock.command == "plan create"
++        return "created"
++
++    result = _cli_writes.run_workspace_mutation(
++        app_ctx, command="plan create", fn=mutate
++    )
++
++    assert result == "created"
++    assert load_count == 2
++    assert inspect_write_lock(project).held is False
++
++
++def test_workspace_mutation_releases_lock_on_failure(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    project = _project_root(tmp_path)
++    app_ctx = AppContext(root=project, cwd=None, json_output=False)
++    workspace = cast(
++        Workspace,
++        SimpleNamespace(
++            project_root=project,
++            project_uuid="00000000-0000-4000-8000-000000000008",
++        ),
++    )
++    monkeypatch.setattr(_cli_writes, "load_workspace", lambda _ctx: workspace)
++
++    def fail(_resolved_workspace):
++        assert inspect_write_lock(project).held is True
++        raise RuntimeError("mutation failed")
++
++    with pytest.raises(RuntimeError, match="mutation failed"):
++        _cli_writes.run_workspace_mutation(app_ctx, command="plan create", fn=fail)
++
++    assert inspect_write_lock(project).held is False
++
++
++def test_plan_create_holds_lock_through_build(
++    initialized_workspace: Path, invoke, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    original_create = _cli_module.create_plan
++    original_build = _cli_module.build_plan
++    observed: list[str] = []
++
++    def check_lock(workspace: Workspace) -> None:
++        lock = inspect_write_lock(workspace.project_root)
++        assert lock.held is True
++        assert lock.command == "plan.create"
++
++    def create(workspace: Workspace, *args, **kwargs):
++        check_lock(workspace)
++        observed.append("create")
++        return original_create(workspace, *args, **kwargs)
++
++    def build(workspace: Workspace, *args, **kwargs):
++        check_lock(workspace)
++        observed.append("build")
++        return original_build(workspace, *args, **kwargs)
++
++    monkeypatch.setattr(_cli_module, "create_plan", create)
++    monkeypatch.setattr(_cli_module, "build_plan", build)
++
++    result = invoke(
++        initialized_workspace,
++        "plan",
++        "create",
++        "--title",
++        "locked",
++        "--request",
++        "write lock regression",
++    )
++
++    assert result.exit_code == 0, result.stdout
++    assert observed == ["create", "build"]
++    assert inspect_write_lock(initialized_workspace).held is False
++
++
++def test_workshop_create_holds_lock_through_build(
++    initialized_workspace: Path, invoke, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    original_create = _cli_module.create_workshop
++    original_build = _cli_module.build_workshop
++    observed: list[str] = []
++
++    def check_lock(workspace: Workspace) -> None:
++        lock = inspect_write_lock(workspace.project_root)
++        assert lock.held is True
++        assert lock.command == "workshop.create"
++
++    def create(workspace: Workspace, *args, **kwargs):
++        check_lock(workspace)
++        observed.append("create")
++        return original_create(workspace, *args, **kwargs)
++
++    def build(workspace: Workspace, *args, **kwargs):
++        check_lock(workspace)
++        observed.append("build")
++        return original_build(workspace, *args, **kwargs)
++
++    monkeypatch.setattr(_cli_module, "create_workshop", create)
++    monkeypatch.setattr(_cli_module, "build_workshop", build)
++
++    result = invoke(
++        initialized_workspace,
++        "workshop",
++        "create",
++        "--title",
++        "locked workshop",
++        "--request",
++        "write lock regression",
++    )
++
++    assert result.exit_code == 0, result.stdout
++    assert observed == ["create", "build"]
++    assert inspect_write_lock(initialized_workspace).held is False
++
++
++def _seed_other_writer(project: Path) -> tuple[Path, str]:
++    path = write_lock_path(project)
++    path.parent.mkdir(parents=True, exist_ok=True)
++    contents = json.dumps(
++        {
++            "pid": 1,
++            "hostname": f"{socket.gethostname()}-other",
++            "command": "external writer",
++            "claimed_at": "2026-01-01T00:00:00Z",
++            "project_uuid": "00000000-0000-4000-8000-000000000099",
++        },
++        indent=2,
++        sort_keys=True,
++    )
++    path.write_text(contents, encoding="utf-8")
++    return path, contents
++
++
++def test_read_only_plan_list_does_not_acquire_or_remove_writer_lock(
++    initialized_workspace: Path, invoke, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setattr(_wl_module, "_pid_alive", lambda _pid: True)
++    lock_path, lock_contents = _seed_other_writer(initialized_workspace)
++
++    result = invoke(initialized_workspace, "plan", "list")
++
++    assert result.exit_code == 0, result.stdout
++    assert lock_path.read_text(encoding="utf-8") == lock_contents
++
++
++def test_workspace_mutation_reports_named_contention_error(
++    initialized_workspace: Path, invoke, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setattr(_wl_module, "_pid_alive", lambda _pid: True)
++    _seed_other_writer(initialized_workspace)
++
++    result = invoke(
++        initialized_workspace,
++        "--json",
++        "plan",
++        "create",
++        "--title",
++        "blocked",
++    )
++
++    assert result.exit_code != 0
++    assert json.loads(result.stdout)["error"]["code"] == "PLANLEDGER_ACTIVE_WRITER"
++
++
++def test_storage_set_holds_project_lock(
++    initialized_workspace: Path, invoke, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    import planledger.ledgercore_backend as backend
++
++    original_set = backend.set_planledger_data_target
++
++    def set_target(project_root: Path, **kwargs):
++        lock = inspect_write_lock(project_root)
++        assert lock.held is True
++        assert lock.command == "storage.set"
++        return original_set(project_root, **kwargs)
++
++    monkeypatch.setattr(backend, "set_planledger_data_target", set_target)
++
++    result = invoke(
++        initialized_workspace,
++        "storage",
++        "set",
++        "project",
++        "--local-storage-override",
++    )
++
++    assert result.exit_code == 0, result.stdout
++    assert inspect_write_lock(initialized_workspace).held is False
