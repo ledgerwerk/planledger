@@ -65,6 +65,70 @@ def test_build_is_deterministic_and_standalone(
     assert before_version == after_version
 
 
+def test_build_separates_decisions_from_open_questions(
+    initialized_workspace: Path, invoke
+) -> None:
+    create = invoke(
+        initialized_workspace,
+        "plan",
+        "create",
+        "--title",
+        "Question rendering",
+        "--request",
+        "Render answered and open questions separately.",
+    )
+    assert create.exit_code == 0, create.stdout
+    _fill_required_components(initialized_workspace, invoke)
+
+    questions = (
+        "- [x] REQUIRED(scope): What is in scope? Answer: minimal path.\n"
+        "- [x] DECIDED: Which parser should we use? Answer: use the existing parser.\n"
+        "- [ ] OPTIONAL: Should the output be colored?\n"
+        "- [ ] DEFERRED: Should performance be revisited later?\n"
+        "- [ ] REQUIRED(rollback): What is the repair path?"
+    )
+    saved = invoke(
+        initialized_workspace,
+        "plan",
+        "component",
+        "set",
+        "open_questions",
+        "--text",
+        questions,
+    )
+    assert saved.exit_code == 0, saved.stdout
+
+    rendered = invoke(
+        initialized_workspace,
+        "plan",
+        "build",
+        "plan-0001",
+        "--print",
+    )
+    assert rendered.exit_code == 0, rendered.stdout
+    markdown = rendered.stdout
+    decisions_start = markdown.index("## Decisions")
+    open_questions_start = markdown.index("## Open questions")
+    decisions_section = markdown[decisions_start:open_questions_start]
+    open_questions_section = markdown[open_questions_start:]
+
+    assert decisions_start < open_questions_start
+    assert (
+        "REQUIRED(scope): What is in scope? Answer: minimal path." in decisions_section
+    )
+    assert (
+        "DECIDED: Which parser should we use? Answer: use the existing parser."
+        in decisions_section
+    )
+    assert "OPTIONAL: Should the output be colored?" in open_questions_section
+    assert "DEFERRED: Should performance be revisited later?" in open_questions_section
+    assert "REQUIRED(rollback): What is the repair path?" in open_questions_section
+    assert (
+        "REQUIRED(scope): What is in scope? Answer: minimal path."
+        not in open_questions_section
+    )
+
+
 def test_build_uses_active_plan(initialized_workspace: Path, invoke) -> None:
     invoke(
         initialized_workspace,
@@ -258,6 +322,10 @@ def test_render_compatibility_flags_include_request_and_history(
 def test_implementation_brief_workflow_exports_standalone_sections(
     initialized_workspace: Path, invoke, tmp_path: Path
 ) -> None:
+    from tests.conftest import configure_prompt_profile
+
+    configure_prompt_profile(initialized_workspace, required_question_topics=[])
+
     created = invoke(
         initialized_workspace,
         "plan",

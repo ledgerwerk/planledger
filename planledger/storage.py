@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import copy
+import re
 import shutil
 import sys
-from collections.abc import Iterable
+import tempfile
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +16,9 @@ from ledgercore.io import content_hash
 from planledger.errors import PlanledgerError
 from planledger.guardrails import (
     count_resolved_required_questions,
+    infer_untagged_resolved_required_question_topics,
     resolved_required_question_topics,
+    unresolved_required_question_topic,
     unresolved_required_question_topics,
     unresolved_required_questions,
     validate_handoff_contents,
@@ -529,17 +533,14 @@ def _profile_done_errors(
     plan: Plan,
     contents: dict[str, str],
 ) -> list[str]:
-    """Block done when an active profile requires resolved questions.
+    """Block done when configured question topics or counts remain unresolved."""
+    errors: list[str] = []
 
-    Returns no errors when no profile is active or the configured minimum is 0,
-    preserving the default permissive behavior.
-    """
     profile = active_prompt_profile_for_plan(
         workspace, plan, request_text=contents.get("request", "")
     )
     if profile is None or not profile.active:
-        # A configured-but-inactive profile still enforces its minimum only
-        # when active, because the resolved-question gate is plan-scoped.
+        # An enabled configured profile enforces topic and numeric gates even if inactive.
         configured = load_prompt_profile(
             workspace.config, request_text=contents.get("request", "")
         )
@@ -547,20 +548,39 @@ def _profile_done_errors(
             return []
         profile = configured
 
-    required_count = profile.min_resolved_required_questions_before_done
-    if required_count <= 0:
-        return []
+    open_questions = contents.get("open_questions", "")
+    resolved_topics = resolved_required_question_topics(open_questions)
+    configured_topics = tuple(
+        dict.fromkeys(topic.lower() for topic in profile.required_question_topics)
+    )
+    resolved_topics.update(
+        infer_untagged_resolved_required_question_topics(
+            open_questions,
+            {topic: _default_question_for_topic(topic) for topic in configured_topics},
+            resolved_topics=resolved_topics,
+        )
+    )
+    unresolved_topics = unresolved_required_question_topics(open_questions)
+    missing_topics = [
+        topic
+        for topic in configured_topics
+        if topic not in resolved_topics or topic in unresolved_topics
+    ]
+    if missing_topics:
+        errors.append(
+            "Prompt profile 'planning_workshop' requires resolved answers for "
+            f"configured required topic(s): {', '.join(missing_topics)}."
+        )
 
-    resolved = count_resolved_required_questions(contents.get("open_questions", ""))
-    if resolved < required_count:
-        return [
-            (
-                "Prompt profile 'planning_workshop' requires "
-                f"{required_count} resolved required question(s) before done; "
-                f"found {resolved}."
-            )
-        ]
-    return []
+    required_count = profile.min_resolved_required_questions_before_done
+    resolved_count = count_resolved_required_questions(open_questions)
+    if required_count > 0 and resolved_count < required_count:
+        errors.append(
+            "Prompt profile 'planning_workshop' requires "
+            f"{required_count} resolved required question(s) before done; "
+            f"found {resolved_count}."
+        )
+    return errors
 
 
 def validate_plan(
@@ -800,6 +820,52 @@ def set_component(
     )
 
 
+def answer_required_question(
+    workspace: Workspace, plan_id: str, topic: str, answer: str
+) -> Plan:
+    normalized_topic = topic.strip().lower()
+    if not re.fullmatch(r"[a-z0-9_-]+", normalized_topic):
+        raise PlanledgerError(
+            "invalid_question_topic",
+            "Question topics must contain only lowercase letters, digits, underscores, or hyphens.",
+        )
+    if not answer.strip():
+        raise PlanledgerError(
+            "empty_question_answer", "A required-question answer must not be empty."
+        )
+
+    plan = load_plan(workspace, plan_id)
+    content = load_component_content(plan, "open_questions")
+    pattern = re.compile(
+        r"^(?P<bullet>[-*]\s+)\[\s\]\s+REQUIRED\((?P<topic>[a-z0-9_-]+)\):\s*(?P<question>.+?)\s*$",
+        re.IGNORECASE,
+    )
+    lines = content.splitlines()
+    for index, line in enumerate(lines):
+        match = pattern.match(line)
+        if match is None or match.group("topic").lower() != normalized_topic:
+            continue
+        lines[index] = (
+            f"{match.group('bullet')}[x] REQUIRED({match.group('topic')}): "
+            f"{match.group('question')} Answer: {answer.strip()}"
+        )
+        updated = "\n".join(lines)
+        if content.endswith("\n"):
+            updated += "\n"
+        return set_component(
+            workspace,
+            plan_id,
+            "open_questions",
+            updated,
+            reason=f"Answered REQUIRED({normalized_topic}) question.",
+        )
+
+    raise PlanledgerError(
+        "required_question_not_found",
+        f"No unresolved REQUIRED({normalized_topic}) question exists for plan {plan_id}.",
+    )
+
+
 def append_component(
     workspace: Workspace,
     plan_id: str,
@@ -841,31 +907,59 @@ def set_plan_status(
     )
 
 
+def _version_collision(target: Path) -> PlanledgerError:
+    return PlanledgerError(
+        "PLANLEDGER_VERSION_COLLISION",
+        f"Version snapshot already exists: {target}.",
+        details={"path": str(target)},
+    )
+
+
+def _publish_snapshot(target: Path, populate: Callable[[Path], None]) -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists() or target.is_symlink():
+        raise _version_collision(target)
+
+    temporary = Path(tempfile.mkdtemp(prefix=f".{target.name}.tmp-", dir=target.parent))
+    try:
+        populate(temporary)
+        if target.exists() or target.is_symlink():
+            raise _version_collision(target)
+        try:
+            temporary.rename(target)
+        except FileExistsError as exc:
+            raise _version_collision(target) from exc
+    except Exception:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
+    return target
+
+
 def snapshot_version(plan: Plan) -> Path:
     target = version_snapshot_dir(plan, plan.version)
-    if target.exists():
-        shutil.rmtree(target)
-    target.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(plan_metadata_path_from_dir(plan.path), target / "plan.yaml")
-    shutil.copytree(plan.path / "components", target / "components")
-    manifest = {
-        "plan_id": plan.plan_id,
-        "version": plan.version,
-        "status": plan.status,
-        "generated_at": now_iso(),
-        "components": {
-            key: {
-                "path": spec.path,
-                "sha256": spec.sha256,
-            }
-            for key, spec in sorted(
-                plan.components.items(),
-                key=lambda item: (item[1].order, item[0]),
-            )
-        },
-    }
-    _write_yaml(target / "manifest.yaml", manifest)
-    return target
+
+    def populate(directory: Path) -> None:
+        shutil.copy2(plan_metadata_path_from_dir(plan.path), directory / "plan.yaml")
+        shutil.copytree(plan.path / "components", directory / "components")
+        manifest = {
+            "plan_id": plan.plan_id,
+            "version": plan.version,
+            "status": plan.status,
+            "generated_at": now_iso(),
+            "components": {
+                key: {
+                    "path": spec.path,
+                    "sha256": spec.sha256,
+                }
+                for key, spec in sorted(
+                    plan.components.items(),
+                    key=lambda item: (item[1].order, item[0]),
+                )
+            },
+        }
+        _write_yaml(directory / "manifest.yaml", manifest)
+
+    return _publish_snapshot(target, populate)
 
 
 def parse_version(value: str) -> int:
@@ -1053,6 +1147,10 @@ def _compute_active_workshop_next_action(workspace: Workspace) -> dict[str, Any]
         "status": None,
         "blockers": [],
         "validation_errors": workshop_errors,
+        "resolved_required_questions_count": count_resolved_required_questions(
+            contents.get("open_questions", "")
+        ),
+        "questions_remaining_count": len(unresolved),
     }
     if unresolved:
         return {
@@ -1060,6 +1158,9 @@ def _compute_active_workshop_next_action(workspace: Workspace) -> dict[str, Any]
             "next_item": "answer_required_workshop_question",
             "next_command": None,
             "question": unresolved[0],
+            "topic": unresolved_required_question_topic(
+                contents.get("open_questions", ""), unresolved[0]
+            ),
         }
     profile = load_prompt_profile(workspace.config, name="planning_workshop")
     if (
@@ -1097,7 +1198,7 @@ def _compute_active_workshop_next_action(workspace: Workspace) -> dict[str, Any]
             **base,
             "next_item": "mark_workshop_shaped",
             "next_command": (
-                f"planledger workshop status {workshop.workshop_id} shaped "
+                f"planledger workshop status shaped --workshop {workshop.workshop_id} "
                 '--reason "Examples, scope, and scenarios are clear."'
             ),
         }
@@ -1113,7 +1214,7 @@ def _compute_active_workshop_next_action(workspace: Workspace) -> dict[str, Any]
     return None
 
 
-def compute_next_action(
+def _compute_next_action(
     workspace: Workspace | None, plan_id: str | None = None
 ) -> dict[str, Any]:
     """Compute the recommended next action for an agent.
@@ -1184,9 +1285,15 @@ def compute_next_action(
         configured_profile.to_dict() if configured_profile.enabled else None
     )
 
+    open_questions_text = contents.get("open_questions", "")
+    resolved_required_count = count_resolved_required_questions(open_questions_text)
+    questions_remaining_count = len(unresolved_required_questions(open_questions_text))
+
     def attach(result: dict[str, Any]) -> dict[str, Any]:
         if profile_payload is not None:
             result["prompt_profile"] = profile_payload
+        result.setdefault("resolved_required_questions_count", resolved_required_count)
+        result.setdefault("questions_remaining_count", questions_remaining_count)
         return result
 
     errors = validate_plan(plan, for_done=True, workspace=workspace)
@@ -1197,6 +1304,25 @@ def compute_next_action(
         if plan.components[key].required and not contents.get(key, "").strip()
     ]
 
+    if len(empty_required) > 1:
+        return attach(
+            {
+                "workspace_initialized": True,
+                "plan_id": plan.plan_id,
+                "status": plan.status,
+                "next_item": "fill_components",
+                "next_command": "planledger plan apply --file -",
+                "agent_instruction": (
+                    "Inspect the repository, then populate all evidence-backed required "
+                    "components in one structured update. Leave decisions that require "
+                    "the human as explicit REQUIRED(topic) questions."
+                ),
+                "missing_required_components": empty_required,
+                "blockers": [],
+                "validation_errors": errors,
+            }
+        )
+
     if empty_required:
         first_empty = empty_required[0]
         return attach(
@@ -1205,8 +1331,9 @@ def compute_next_action(
                 "plan_id": plan.plan_id,
                 "status": plan.status,
                 "next_item": "fill_component",
+                "missing_required_components": empty_required,
                 "next_command": (
-                    f"planledger plan component set {plan.plan_id} {first_empty} "
+                    f"planledger plan component set {first_empty} --plan {plan.plan_id} "
                     f"--file /tmp/{first_empty}.md"
                 ),
                 "blockers": [],
@@ -1214,7 +1341,7 @@ def compute_next_action(
             }
         )
 
-    unresolved = unresolved_required_questions(contents.get("open_questions", ""))
+    unresolved = unresolved_required_questions(open_questions_text)
     if unresolved:
         first_question = unresolved[0]
         return attach(
@@ -1225,6 +1352,9 @@ def compute_next_action(
                 "next_item": "answer_required_question",
                 "next_command": None,
                 "question": first_question,
+                "topic": unresolved_required_question_topic(
+                    open_questions_text, first_question
+                ),
                 "agent_instruction": (
                     "Ask this one required question, include your recommended "
                     "answer, and stop."
@@ -1246,6 +1376,16 @@ def compute_next_action(
     ):
         open_questions_text = contents.get("open_questions", "")
         resolved_topics = resolved_required_question_topics(open_questions_text)
+        resolved_topics.update(
+            infer_untagged_resolved_required_question_topics(
+                open_questions_text,
+                {
+                    topic: _default_question_for_topic(topic)
+                    for topic in configured_profile.required_question_topics
+                },
+                resolved_topics=resolved_topics,
+            )
+        )
         unresolved_topics = unresolved_required_question_topics(open_questions_text)
         resolved_required_count = count_resolved_required_questions(open_questions_text)
         topics_remaining = [
@@ -1345,6 +1485,32 @@ def compute_next_action(
             "validation_errors": [],
         }
     )
+
+
+def compute_next_action(
+    workspace: Workspace | None, plan_id: str | None = None
+) -> dict[str, Any]:
+    result = _compute_next_action(workspace, plan_id)
+    result["next_action_schema"] = "planledger.next_action.v2"
+    defaults: dict[str, Any] = {
+        "workspace_initialized": workspace is not None,
+        "plan_id": None,
+        "status": None,
+        "next_item": None,
+        "next_command": None,
+        "topic": None,
+        "question": None,
+        "agent_instruction": None,
+        "missing_required_components": [],
+        "resolved_required_questions_count": 0,
+        "questions_remaining_count": 0,
+        "blockers": [],
+        "validation_errors": [],
+        "prompt_profile": None,
+    }
+    for key, value in defaults.items():
+        result.setdefault(key, value)
+    return result
 
 
 VALID_WORKSHOP_STATUSES: set[WorkshopStatus] = {
@@ -1781,30 +1947,30 @@ def set_workshop_status(
 
 def snapshot_workshop_version(workshop: Workshop) -> Path:
     target = workshop_version_snapshot_dir(workshop, workshop.version)
-    if target.exists():
-        shutil.rmtree(target)
-    target.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(
-        workshop_metadata_path_from_dir(workshop.path), target / "workshop.yaml"
-    )
-    shutil.copytree(workshop.path / "components", target / "components")
-    _write_yaml(
-        target / "manifest.yaml",
-        {
-            "workshop_id": workshop.workshop_id,
-            "version": workshop.version,
-            "status": workshop.status,
-            "generated_at": now_iso(),
-            "components": {
-                k: {"path": v.path, "sha256": v.sha256}
-                for k, v in sorted(
-                    workshop.components.items(),
-                    key=lambda item: (item[1].order, item[0]),
-                )
+
+    def populate(directory: Path) -> None:
+        shutil.copy2(
+            workshop_metadata_path_from_dir(workshop.path), directory / "workshop.yaml"
+        )
+        shutil.copytree(workshop.path / "components", directory / "components")
+        _write_yaml(
+            directory / "manifest.yaml",
+            {
+                "workshop_id": workshop.workshop_id,
+                "version": workshop.version,
+                "status": workshop.status,
+                "generated_at": now_iso(),
+                "components": {
+                    key: {"path": spec.path, "sha256": spec.sha256}
+                    for key, spec in sorted(
+                        workshop.components.items(),
+                        key=lambda item: (item[1].order, item[0]),
+                    )
+                },
             },
-        },
-    )
-    return target
+        )
+
+    return _publish_snapshot(target, populate)
 
 
 def list_workshop_versions(workshop: Workshop) -> list[str]:

@@ -15,18 +15,43 @@ planledger init --project-name "Demo" --create-external-store
 planledger plan create --title "Add feature A" \
     --request "Please review how we can add feature A."
 
-# Set components from files
-planledger plan component set plan-0001 context --file context.md
-planledger plan component set plan-0001 approach --file approach.md
-planledger plan component set plan-0001 todo_items --file todos.md
-planledger plan component set plan-0001 target_files --file target_files.md
-planledger plan component set plan-0001 validation --file validation.md
-planledger plan component set plan-0001 risks --file risks.md
+# Populate required components in one batch after repository inspection
+cat <<'YAML' | planledger plan apply --file -
+schema: planledger.structured_plan.v1
+operation: update
+plan_id: plan-0001
+reason: Populate repository-backed implementation components.
+components:
+  summary: "Implement feature A with a reviewable handoff."
+  context: "Record repository evidence and constraints."
+  approach: "Use the existing project patterns for the smallest source-backed change."
+  todo_items: |
+    ### TODO-001: Implement feature A
+
+    **Target files**
+
+    - `src/feature.py`
+    - `tests/test_feature.py`
+
+    **Acceptance criteria**
+
+    - [ ] Feature A works and has a regression test.
+
+    **Validation**
+
+    - `python -m pytest -q tests/test_feature.py`
+  target_files: |
+    - `src/feature.py`
+    - `tests/test_feature.py`
+  validation: |
+    - `python -m pytest -q tests/test_feature.py`
+  risks: "Risk: scope expansion. Mitigation: keep the change bounded."
+YAML
 
 # Build, validate, and complete the handoff
 planledger plan build plan-0001
 planledger plan validate plan-0001
-planledger plan status plan-0001 done --reason "Ready for coding agent handoff."
+planledger plan status done --plan plan-0001 --reason "Ready for coding agent handoff."
 ```
 
 After `done`, the rendered Markdown artifact is stored below

@@ -38,7 +38,7 @@ authoritative paths and must not be reconstructed by clients.
 ```text
 planledger plan create --title TITLE [--request TEXT | --request-file PATH | --stdin] [--status new|in_progress]
 planledger plan list [--status STATUS]
-planledger plan show PLAN_ID [--component KEY] [--rendered]
+planledger plan show [PLAN_ID] [--plan PLAN_ID] [--component KEY] [--rendered]
 planledger plan activate PLAN_ID
 planledger plan status STATUS [PLAN_ID] [--plan PLAN_ID] --reason TEXT
 planledger plan cancel PLAN_ID --reason TEXT
@@ -47,10 +47,10 @@ planledger plan cancel PLAN_ID --reason TEXT
 ## Component editing
 
 ```text
-planledger plan component list PLAN_ID
-planledger plan component show PLAN_ID COMPONENT
-planledger plan component set PLAN_ID COMPONENT (--text TEXT | --file PATH | --stdin) [--reason TEXT]
-planledger plan component append PLAN_ID COMPONENT (--text TEXT | --file PATH | --stdin) [--reason TEXT]
+planledger plan component list [PLAN_ID] [--plan PLAN_ID]
+planledger plan component show COMPONENT [--plan PLAN_ID]
+planledger plan component set COMPONENT [--plan PLAN_ID] (--text TEXT | --file PATH | --stdin) [--reason TEXT]
+planledger plan component append COMPONENT [--plan PLAN_ID] (--text TEXT | --file PATH | --stdin) [--reason TEXT]
 ```
 
 ## Build, validate, and version
@@ -63,10 +63,21 @@ planledger plan versions PLAN_ID
 planledger plan diff PLAN_ID --from v0001 --to v0002
 ```
 
-Structured bundles use `planledger.structured_plan.v1`:
+Structured bundles use `planledger.structured_plan.v1`. JSON and safe YAML are
+accepted, and update bundles require a non-empty `reason`:
 
 ```text
 planledger plan apply --file PATH_OR_DASH [--dry-run]
+```
+
+```yaml
+schema: planledger.structured_plan.v1
+operation: update
+plan_id: plan-0001
+reason: Refine the executive summary.
+components:
+  summary: |
+    The review found a safe migration path.
 ```
 
 Workshop commands use the corresponding `workshop` and

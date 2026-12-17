@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import yaml
 from ledgercore.errors import IdFormatError
 
 from planledger.errors import PlanledgerError
@@ -37,17 +38,37 @@ def load_bundle(path: Path) -> dict[str, Any]:
                 "not_found",
                 f"Bundle file does not exist: {path}",
             ) from exc
-    try:
-        loaded = json.loads(content)
-    except json.JSONDecodeError as exc:
-        raise PlanledgerError(
-            "invalid_bundle",
-            f"Bundle is not valid JSON: {exc}",
-        ) from exc
+
+    suffix = path.suffix.lower()
+    if suffix in {".yaml", ".yml"}:
+        try:
+            loaded = yaml.safe_load(content)
+        except yaml.YAMLError as exc:
+            raise PlanledgerError(
+                "invalid_bundle",
+                f"Bundle is not valid YAML: {exc}",
+            ) from exc
+    else:
+        try:
+            loaded = json.loads(content)
+        except json.JSONDecodeError as json_exc:
+            if suffix == ".json":
+                raise PlanledgerError(
+                    "invalid_bundle",
+                    f"Bundle is not valid JSON: {json_exc}",
+                ) from json_exc
+            try:
+                loaded = yaml.safe_load(content)
+            except yaml.YAMLError as yaml_exc:
+                raise PlanledgerError(
+                    "invalid_bundle",
+                    f"Bundle is not valid JSON or YAML: {yaml_exc}",
+                ) from yaml_exc
+
     if not isinstance(loaded, dict):
         raise PlanledgerError(
             "invalid_bundle",
-            "Bundle must be a JSON object.",
+            "Bundle must be a JSON or YAML object.",
         )
     return loaded
 

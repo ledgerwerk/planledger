@@ -182,6 +182,10 @@ A component may supply a complete Markdown fragment. If its first non-whitespace
 
 `done` means the implementation brief is structurally ready for coding-agent handoff. Plan validation does not mean the implementation itself has passed its tests.
 
+## Mutation safety
+
+Read-only repository inspection can be parallelized. Planledger mutations must be sequential: never launch multiple writers concurrently or chain multiple mutating heredocs in one shell command. Prefer one structured YAML apply for initial multi-component population. Wait for each mutation to finish and inspect its result before issuing the next write.
+
 ## Planning protocol
 
 1. Create the plan:
@@ -189,17 +193,22 @@ A component may supply a complete Markdown fragment. If its first non-whitespace
    Or use stdin for the request:
    `cat <<'MD' | planledger plan create --title "Short title" --stdin`
 2. Inspect repository files relevant to the request.
-3. Populate required components. Prefer `--stdin` or `--file -` for multiline content:
-   - `cat <<'MD' | planledger plan component set summary --stdin --reason "Define summary."`
-   - Or use `plan apply --file -` for multi-component population in one versioned update.
-4. Set required components:
-   - `summary`
-   - `context`
-   - `approach`
-   - `todo_items`
-   - `target_files`
-   - `validation`
-   - `risks`
+3. Populate required components together in one structured update when creating a plan. Prefer safe YAML and include `schema`, `operation: update`, `plan_id`, a non-empty `reason`, and every evidence-backed required component:
+   ```yaml
+   schema: planledger.structured_plan.v1
+   operation: update
+   plan_id: plan-0001
+   reason: Populate repository-backed implementation components.
+   components:
+     summary: "A concise, source-backed handoff."
+     context: "Repository evidence and constraints."
+     approach: "One selected implementation path."
+     todo_items: "Structured TODO-001 items."
+     target_files: "Every TODO target, listed globally."
+     validation: "Commands that will be run."
+     risks: "Risks and mitigations."
+   ```
+4. Use `planledger plan component set COMPONENT --plan PLAN_ID ... --reason REASON` only for an isolated correction. Do not launch Planledger writes concurrently or chain multiple mutating heredocs. Wait for each write to finish, then refresh `next-action` before another mutation.
 5. Set optional components when useful:
    - `open_questions`
    - `assumptions`
@@ -225,6 +234,7 @@ planledger --json next-action --plan PLAN_ID
 
 Map the returned `next_item` to behavior:
 
+- `fill_components`: populate all listed required components in one safe YAML `plan apply --file -` update with a non-empty reason, then refresh `next-action`.
 - `fill_component`: populate the named component.
 - `answer_required_question`: ask only the surfaced `question` and stop.
 - `ask_plan_question`: when it carries a `topic`, record `- [ ] REQUIRED(topic): ...`, ask exactly that one question with a recommended answer, and stop. When it has no `topic`, ask exactly one unresolved plan-quality question and stop.
@@ -237,11 +247,17 @@ Do not mark a plan `done` until `next-action` indicates done-readiness (`mark_do
 
 ## Question protocol
 
-- If required decisions are missing, write them to `open_questions`, ask the user in chat, and stop.
-- Do not invent answers to required questions from inference.
-- When the user answers, update `open_questions`, `assumptions`, `approach`, and `todo_items` with a reason.
-- If proceeding under assumptions, state the assumptions explicitly in the `assumptions` component.
-- Mark resolved required questions with `- [x] REQUIRED:` syntax so the guardrail allows `done`.
+- Record required questions as `- [ ] REQUIRED(topic): <question>` and preserve the topic through resolution.
+- When the user answers, run `planledger plan question answer --plan PLAN_ID --topic TOPIC --answer TEXT`. Reflect the answer in relevant components with a specific mutation reason.
+- Do not invent answers to unresolved required questions from inference. Inspect repository evidence first, then ask one question with a recommended answer and stop.
+- Use `- [ ] OPTIONAL: ...` or `- [ ] DEFERRED: ...` only for intentionally open non-blocking questions. Use checked `- [x] DECIDED: ...` for explicit resolved decisions.
+- If proceeding under an assumption, state it explicitly in `assumptions` and do not disguise a human decision as an assumption.
+
+## Architecture decision protocol
+
+- Inspect the repository and select one evidence-backed implementation path. Do not leave alternatives such as "if needed", "either A or B", or "choose later" in `approach` or `todo_items`.
+- If the choice requires human input, record `REQUIRED(topic)`, recommend one option, ask only that question, and stop.
+- If an item is intentionally outside this implementation, record it as `DEFERRED`; use `OPTIONAL` only when it is genuinely non-blocking.
 
 ## Planning interview profile protocol
 
@@ -250,11 +266,10 @@ When `planledger --json next-action` returns `prompt_profile.name == "planning_w
 Rules:
 
 - If the question can be answered by inspecting repository files, inspect the repository instead of asking the user.
-- Record each required question in the `open_questions` component as a `- [ ] REQUIRED:` line before or when you ask it.
-- Ask exactly one unresolved plan-quality question per turn and include a recommended answer immediately below it.
-- Do not ask multiple questions in one response.
-- When the user answers, update the line to `- [x] REQUIRED: <question> — Answer: <answer>`, then reflect the answer in `assumptions`, `approach`, `todo_items`, `target_files`, or `validation` when relevant.
-- Run `planledger --json next-action --plan PLAN_ID` again and ask the next question only if it reports another question is needed (`next_item == "ask_plan_question"` or `next_item == "answer_required_question"`).
+- Record each required question in `open_questions` as `- [ ] REQUIRED(topic): <question>` before or when you ask it.
+- Ask exactly one unresolved plan-quality question per turn, include a recommended answer, then stop and wait for the user.
+- When the user answers, run `planledger plan question answer --plan PLAN_ID --topic TOPIC --answer TEXT`; do not remove or change the `REQUIRED(topic)` tag. Reflect the answer in relevant plan components with a specific reason.
+- Run `planledger --json next-action --plan PLAN_ID` again and ask another question only if the result reports `ask_plan_question` or `answer_required_question`.
 - When `next_item == "answer_required_question"`, ask only the surfaced `question`, include your recommended answer, and stop.
 
 This profile is an optional Planledger prompt profile obeyed by this single skill. It does not create a separate skill, it does not make the CLI interview the user itself, and it does not replace the `open_questions` component.
@@ -303,8 +318,9 @@ Before setting `done`:
 
 - Confirm every TODO has a **Validation** heading and at least one recognizable command inside that TODO block. The global `validation` component remains the repository-wide acceptance plan.
 
-5. Confirm the plan has no unresolved required questions (no `- [ ] REQUIRED:` in `open_questions`).
-6. Confirm the human approved the plan or explicitly requested a finished handoff.
+5. Confirm no required topic remains unresolved, no unchecked unclassified question remains, and open items use `OPTIONAL` or `DEFERRED`.
+6. Confirm TODO IDs are unique and increasing and every per-item target file appears in the global `target_files` component.
+7. Confirm the human approved the plan or explicitly requested a finished handoff.
 
 Then run:
 
@@ -327,35 +343,28 @@ Example:
 
 ```bash
 planledger plan status rework --reason "Human requested a smaller migration step."
-planledger plan component set todo_items --file /tmp/todos.md --reason "Split migration from API changes."
+planledger plan component set todo_items --plan plan-0001 --file /tmp/todos.md --reason "Split migration from API changes."
 planledger plan build
 planledger plan validate
 ```
 
-Use `planledger plan apply --file - --dry-run` before large multi-component updates or when the JSON is hand-written. For small targeted updates, direct `planledger plan apply --file -` is acceptable.
-
-Use bundles for batch creation/update only when they make the operation clearer than individual component commands. Do not force temporary files just to dry-run JSON; prefer stdin with `--file -`.
-
-Prefer `planledger plan apply --file -` for multi-component population without temporary files:
+Prefer one structured batch update for initial multi-component population. Bundles accept JSON and safe YAML, and every update requires a non-empty `reason`. Use `--dry-run` for a hand-written bundle before applying it.
 
 ```bash
-cat <<'JSON' | planledger plan apply --file -
-{
-  "schema": "planledger.structured_plan.v1",
-  "operation": "update",
-  "plan_id": "plan-0004",
-  "reason": "Populate implementation handoff plan.",
-  "components": {
-    "summary": "...",
-    "context": "...",
-    "approach": "...",
-    "todo_items": "...",
-    "target_files": "...",
-    "validation": "...",
-    "risks": "..."
-  }
-}
-JSON
+cat <<'YAML' | planledger plan apply --file -
+schema: planledger.structured_plan.v1
+operation: update
+plan_id: plan-0004
+reason: Populate the implementation handoff plan.
+components:
+  summary: "Evidence-backed implementation handoff."
+  context: "Repository evidence and constraints."
+  approach: "One selected implementation path."
+  todo_items: "Structured TODO-001 items."
+  target_files: "Every TODO target, listed globally."
+  validation: "Commands that will be run."
+  risks: "Risks and mitigations."
+YAML
 ```
 
 ## Which read command to use
@@ -413,20 +422,9 @@ planledger status --check
 planledger init
 planledger --json plan list
 planledger plan create --title "Short title" --request "Original request"
-cat <<'MD' | planledger plan component set summary --stdin --reason "Define summary."
-Summary from stdin.
-MD
-cat <<'MD' | planledger plan component set context --stdin
-Context from stdin.
-MD
-planledger plan component set approach --file approach.md
-planledger plan component set todo_items --file todos.md
-planledger plan component set target_files --file target_files.md
-planledger plan component set validation --file validation.md
-planledger plan component set risks --file risks.md
-cat <<'JSON' | planledger plan apply --file -
-{ "schema": "planledger.structured_plan.v1", "operation": "update", "plan_id": "plan-0001", "reason": "Batch update.", "components": { "summary": "..." } }
-JSON
+# For initial population, prepare one YAML bundle with a non-empty reason
+planledger plan apply --file plan.yaml --dry-run
+planledger plan apply --file plan.yaml
 planledger plan build
 planledger plan validate
 planledger plan status done --reason "Ready for handoff."

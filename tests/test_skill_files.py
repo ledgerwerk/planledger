@@ -205,12 +205,33 @@ def test_skill_documents_planning_interview_profile() -> None:
         "inspect the repository" in skill_lower
     )
     assert "stop and wait for the user" in skill_lower
-    assert "- [ ] REQUIRED:" in skill
-    assert "- [x] REQUIRED:" in skill
+    assert "- [ ] REQUIRED(topic):" in skill
+    assert "do not remove or change the `REQUIRED(topic)` tag" in skill
+    assert "OPTIONAL" in skill
+    assert "DEFERRED" in skill
+    assert "DECIDED" in skill
+    assert "planledger plan question answer --plan PLAN_ID" in skill
+    assert "mutations must be sequential" in skill.lower()
+    assert "if needed" in skill.lower()
     # No separate grilling / planning-interview skill is introduced.
     assert "skills/grilling" not in skill_lower
     assert "skills/planning-interview" not in skill_lower
     assert "skills/design-review" not in skill_lower
+
+
+def test_agent_workflow_documents_batch_mutation_and_question_safety() -> None:
+    workflow = (REPO_ROOT / "docs" / "agent-workflow.md").read_text(encoding="utf-8")
+    workflow_lower = workflow.lower()
+
+    assert "one structured batch update" in workflow_lower
+    assert "do not launch writes" in workflow_lower
+    assert "planledger plan question answer --plan" in workflow
+    assert "required(topic)" in workflow_lower
+    assert "if needed" in workflow_lower
+    assert "operation: update" in workflow
+    assert (
+        "reason: populate repository-backed implementation components" in workflow_lower
+    )
 
 
 def test_no_separate_planning_interview_skill_directory() -> None:
@@ -227,6 +248,7 @@ def test_skill_documents_next_action_checkpoint_loop() -> None:
 
     assert "## next-action checkpoint protocol" in skill
     assert "planledger --json next-action --plan PLAN_ID" in skill
+    assert "fill_components" in skill
     assert "fill_component" in skill
     assert "answer_required_question" in skill
     assert "ask_plan_question" in skill
@@ -259,12 +281,10 @@ def test_skill_documents_plan_apply_dry_run_policy() -> None:
     )
     skill_lower = skill.lower()
 
-    assert "planledger plan apply --file - --dry-run" in skill
-    assert "large multi-component updates" in skill_lower
-    assert "json is hand-written" in skill_lower
-    assert "small targeted updates" in skill_lower
-    assert "direct `planledger plan apply --file -` is acceptable" in skill
-    assert "Do not force temporary files" in skill
+    assert "prefer one structured batch update" in skill_lower
+    assert "bundles accept json and safe yaml" in skill_lower
+    assert "every update requires a non-empty `reason`" in skill_lower
+    assert "use `--dry-run` for a hand-written bundle" in skill_lower
 
 
 def test_skill_documents_file_driven_review_brief_protocol() -> None:

@@ -40,6 +40,12 @@ def _fill_required_components(workspace: Path, invoke) -> None:
 def test_valid_and_invalid_status_transitions(
     initialized_workspace: Path, invoke
 ) -> None:
+    from tests.conftest import configure_prompt_profile
+
+    configure_prompt_profile(
+        initialized_workspace,
+        required_question_topics=[],
+    )
     create = invoke(
         initialized_workspace,
         "plan",
@@ -258,6 +264,9 @@ def test_plan_no_active_plan_no_selector_fails(
 
 
 def _create_and_fill_plan(workspace: Path, invoke) -> str:
+    from tests.conftest import configure_prompt_profile
+
+    configure_prompt_profile(workspace, required_question_topics=[])
     create = invoke(
         workspace,
         "plan",

@@ -27,8 +27,8 @@ Use `planledger plan component set` to replace a component, or
 `planledger plan component append` to append content:
 
 ```bash
-planledger plan component set plan-0001 approach --file approach.md
-planledger plan component append plan-0001 notes --text "Added scope note."
+planledger plan component set approach --plan plan-0001 --file approach.md
+planledger plan component append notes --plan plan-0001 --text "Added scope note."
 ```
 
 ## Todo item template

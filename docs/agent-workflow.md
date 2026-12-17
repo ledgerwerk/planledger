@@ -67,33 +67,54 @@ canonical global ref is derived and does not create task-manager integration.
 
 ## Step 3: Populate components
 
-Inspect the repository, collect evidence, and set each component:
+Inspect the repository and collect evidence before writing components. Initial
+population should use one structured batch update rather than multiple
+component-set writes. Planledger mutations are serialized: do not launch writes
+concurrently or chain several mutating heredocs in one shell command. Wait for
+each mutation to finish, then refresh `next-action` before deciding on another
+write.
 
 ```bash
-# Set components individually using stdin or files
-cat <<'MD' | planledger plan component set plan-0001 context --stdin
-Repository evidence...
-MD
+cat <<'YAML' | planledger plan apply --file -
+schema: planledger.structured_plan.v1
+operation: update
+plan_id: plan-0001
+reason: Populate repository-backed implementation components.
+components:
+  summary: |
+    Implement the requested change with a clear, reviewable handoff.
+  context: |
+    Record repository findings and source evidence.
+  approach: |
+    Choose one evidence-backed implementation path; do not leave "if needed" branches.
+  todo_items: |
+    ### TODO-001: Implement the requested behavior
 
-# Or populate many components in one versioned update
-cat <<'JSON' | planledger plan apply --file -
-{
-  "schema": "planledger.structured_plan.v1",
-  "operation": "update",
-  "plan_id": "plan-0001",
-  "reason": "Populate required components.",
-  "components": {
-    "summary": "Ready for implementation.",
-    "context": "Repository evidence...",
-    "approach": "Implementation sequence...",
-    "todo_items": "### TODO-001: ...",
-    "target_files": "- [`src/file.py`](src/file.py)",
-    "validation": "- `python -m pytest -q`",
-    "risks": "- Risk: ..."
-  }
-}
-JSON
+    **Target files**
+
+    - `src/example.py`
+    - `tests/test_example.py`
+
+    **Acceptance criteria**
+
+    - [ ] The requested behavior is implemented and regression-tested.
+
+    **Validation**
+
+    - `python -m pytest -q tests/test_example.py`
+  target_files: |
+    - `src/example.py`
+    - `tests/test_example.py`
+  validation: |
+    - `python -m pytest -q tests/test_example.py`
+  risks: |
+    - Risk: scope expansion. Mitigation: keep the change within the accepted request.
+YAML
 ```
+
+Update bundles require a non-empty `reason`. JSON is also supported. Use
+`planledger plan component set COMPONENT --plan PLAN_ID ...` for an isolated
+single-component correction, not initial population.
 
 ## Step 4: Build and validate
 
@@ -128,21 +149,7 @@ planledger plan export --plan plan-0001
 
 ## Structured bundle workflow
 
-Agents can also use the `planledger.structured_plan.v1` JSON bundle format
-to create or update plans in one step. Use `plan apply --file - --dry-run`
-before large multi-component updates or when the JSON is hand-written. For
-small targeted updates, direct `plan apply --file -` is acceptable and does
-not require a temporary file:
-
-```bash
-cat <<'JSON' | planledger plan apply --file - --dry-run
-{ "schema": "planledger.structured_plan.v1", "operation": "update", "plan_id": "plan-0001", "components": { "summary": "..." } }
-JSON
-
-cat <<'JSON' | planledger plan apply --file -
-{ "schema": "planledger.structured_plan.v1", "operation": "update", "plan_id": "plan-0001", "components": { "summary": "..." } }
-JSON
-```
+Structured plan bundles accept JSON or safe YAML. Every update bundle requires a non-empty `reason`; use `--dry-run` to check a hand-written bundle before applying it. Prefer one batch update for initial component population, as shown in Step 3.
 
 ## Step 7: Optional planning interview
 
@@ -167,9 +174,16 @@ planledger --json next-action
 # result.prompt_profile.active == true
 ```
 
-Required questions are recorded as `- [ ] REQUIRED:` lines and resolved as
-`- [x] REQUIRED:` lines in `open_questions`. `planning_workshop` is the
-canonical feature name; `shape this feature` is only a trigger phrase.
+Required questions use `- [ ] REQUIRED(topic): ...` and must preserve the topic
+when answered. Use the first-class answer command:
+
+```bash
+planledger plan question answer --plan plan-0001 --topic scope --answer "Keep the scope minimal."
+```
+
+This records a checked `REQUIRED(scope)` answer. Use `OPTIONAL` or `DEFERRED`
+for intentionally open non-blocking questions, and checked `DECIDED` lines for
+resolved decisions. An unchecked unclassified question blocks `done`.
 
 ## Storage and migration
 

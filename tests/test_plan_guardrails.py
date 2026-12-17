@@ -4,6 +4,7 @@ from pathlib import Path
 
 from planledger.guardrails import (
     count_resolved_required_questions,
+    infer_untagged_resolved_required_question_topics,
     resolved_required_question_topics,
     unresolved_required_question_topics,
     unresolved_required_questions,
@@ -37,7 +38,8 @@ def _valid_contents() -> dict[str, str]:
             "- `python -m pytest tests/test_plan_bundle.py -q`"
         ),
         "target_files": (
-            "- [`planledger/storage.py`](planledger/storage.py) — validation wiring."
+            "- [`planledger/storage.py`](planledger/storage.py) — validation wiring.\n"
+            "- [`planledger/bundle.py`](planledger/bundle.py) — bundle updates."
         ),
         "validation": "- `python -m pytest tests/test_plan_guardrails.py -q`",
         "risks": (
@@ -50,6 +52,32 @@ def _valid_contents() -> dict[str, str]:
 def test_valid_handoff_passes() -> None:
     errors = validate_handoff_contents(_valid_contents())
     assert errors == []
+
+
+def test_done_rejects_duplicate_todo_identifiers() -> None:
+    contents = _valid_contents()
+    contents["todo_items"] = contents["todo_items"].replace("TODO-002", "TODO-001", 1)
+    errors = validate_handoff_contents(contents)
+    assert any("duplicate identifiers" in error for error in errors)
+
+
+def test_done_rejects_out_of_order_todo_identifiers() -> None:
+    contents = _valid_contents()
+    todo_items = contents["todo_items"]
+    todo_items = todo_items.replace("TODO-001", "TODO-003", 1)
+    todo_items = todo_items.replace("TODO-002", "TODO-001", 1)
+    contents["todo_items"] = todo_items.replace("TODO-003", "TODO-002", 1)
+    errors = validate_handoff_contents(contents)
+    assert any("monotonically increasing order" in error for error in errors)
+
+
+def test_done_rejects_todo_target_missing_from_global_targets() -> None:
+    contents = _valid_contents()
+    contents["target_files"] = "- [`planledger/storage.py`](planledger/storage.py)"
+    errors = validate_handoff_contents(contents)
+    assert any(
+        "planledger/bundle.py" in error and "not listed" in error for error in errors
+    )
 
 
 def test_done_rejects_missing_todo_items() -> None:
@@ -192,9 +220,34 @@ def test_done_accepts_empty_open_questions() -> None:
 
 def test_done_accepts_non_required_open_questions() -> None:
     contents = _valid_contents()
-    contents["open_questions"] = "- [ ] Should we use asyncio?"
+    contents["open_questions"] = (
+        "- [ ] OPTIONAL: Should we use asyncio?\n"
+        "- [ ] DEFERRED: Should we revisit this later?"
+    )
     errors = validate_handoff_contents(contents)
     assert not any("unresolved required questions" in e for e in errors)
+
+
+def test_done_rejects_unchecked_unclassified_questions() -> None:
+    contents = _valid_contents()
+    contents["open_questions"] = "- [ ] Should we use asyncio?"
+    errors = validate_handoff_contents(contents)
+    assert any("unchecked unclassified questions" in error for error in errors)
+
+
+def test_done_accepts_checked_decided_question() -> None:
+    contents = _valid_contents()
+    contents["open_questions"] = (
+        "- [x] DECIDED: Should we use asyncio? Answer: no, keep it synchronous."
+    )
+    assert validate_handoff_contents(contents) == []
+
+
+def test_done_rejects_unchecked_decided_question() -> None:
+    contents = _valid_contents()
+    contents["open_questions"] = "- [ ] DECIDED: Should we use asyncio?"
+    errors = validate_handoff_contents(contents)
+    assert any("unchecked DECIDED question" in error for error in errors)
 
 
 def test_done_rejects_missing_todo_items_cli(
@@ -295,6 +348,9 @@ def test_done_rejects_todo_without_acceptance_criteria_cli(
 def test_done_accepts_complete_handoff_plan_cli(
     initialized_workspace: Path, invoke
 ) -> None:
+    from tests.conftest import configure_prompt_profile
+
+    configure_prompt_profile(initialized_workspace, required_question_topics=[])
     create = invoke(
         initialized_workspace,
         "plan",
@@ -320,6 +376,49 @@ def test_done_accepts_complete_handoff_plan_cli(
     )
 
     assert done.exit_code == 0, done.stdout
+
+
+def test_done_rejects_unclassified_open_question_cli(
+    initialized_workspace: Path, invoke
+) -> None:
+    from tests.conftest import configure_prompt_profile
+    from tests.test_plan_status import _fill_required_components
+
+    configure_prompt_profile(initialized_workspace, required_question_topics=[])
+    created = invoke(
+        initialized_workspace,
+        "plan",
+        "create",
+        "--title",
+        "Unclassified question",
+        "--request",
+        "Create a handoff with an unchecked question.",
+    )
+    assert created.exit_code == 0, created.stdout
+    _fill_required_components(initialized_workspace, invoke)
+
+    saved = invoke(
+        initialized_workspace,
+        "plan",
+        "component",
+        "set",
+        "open_questions",
+        "--text",
+        "- [ ] Should we use asyncio?",
+    )
+    assert saved.exit_code == 0, saved.stdout
+
+    done = invoke(
+        initialized_workspace,
+        "plan",
+        "status",
+        "plan-0001",
+        "done",
+        "--reason",
+        "Ready for handoff.",
+    )
+    assert done.exit_code != 0
+    assert "unchecked unclassified questions" in done.stdout
 
 
 def test_min_resolved_required_questions_blocks_done_until_resolved(
@@ -398,6 +497,33 @@ def test_required_question_regex_accepts_topic_tags() -> None:
     assert resolved_required_question_topics(text) == {"tests"}
 
 
+def test_legacy_answer_topic_inference_requires_exact_match() -> None:
+    inferred = infer_untagged_resolved_required_question_topics(
+        "- [x] REQUIRED: Which API should remain stable? Answer: v2.\n",
+        {"scope": "Which API should remain stable?"},
+    )
+    assert inferred == {"scope"}
+
+
+def test_legacy_answer_topic_inference_ignores_nonmatching_question() -> None:
+    inferred = infer_untagged_resolved_required_question_topics(
+        "- [x] REQUIRED: Which API should change? Answer: v2.\n",
+        {"scope": "Which API should remain stable?"},
+    )
+    assert inferred == set()
+
+
+def test_legacy_answer_topic_inference_ignores_ambiguous_match() -> None:
+    inferred = infer_untagged_resolved_required_question_topics(
+        "- [x] REQUIRED: Which API should remain stable? Answer: v2.\n",
+        {
+            "scope": "Which API should remain stable?",
+            "tests": "Which API should remain stable?",
+        },
+    )
+    assert inferred == set()
+
+
 def test_topic_tagged_required_questions_still_block_done() -> None:
     contents = _valid_contents()
     contents["open_questions"] = "- [ ] REQUIRED(scope): Should we limit scope?"
@@ -443,3 +569,104 @@ def test_done_rejects_todo_validation_without_command() -> None:
 
     errors = validate_handoff_contents(contents)
     assert any("validation command" in error for error in errors)
+
+
+def test_done_gate_names_each_missing_required_topic(
+    initialized_workspace: Path, invoke
+) -> None:
+    from tests.conftest import configure_prompt_profile
+    from tests.test_plan_status import _fill_required_components
+
+    configure_prompt_profile(
+        initialized_workspace,
+        name="planning_workshop",
+        enabled=True,
+        activation="always",
+        required_question_topics=["scope", "tests", "rollback"],
+        min_resolved_required_questions_before_done=2,
+    )
+    created = invoke(
+        initialized_workspace,
+        "plan",
+        "create",
+        "--title",
+        "Topic-gated plan",
+        "--request",
+        "Please verify required topic gates.",
+    )
+    assert created.exit_code == 0, created.stdout
+    _fill_required_components(initialized_workspace, invoke)
+    answered_scope = invoke(
+        initialized_workspace,
+        "plan",
+        "component",
+        "set",
+        "open_questions",
+        "--text",
+        "- [x] REQUIRED(scope): What is in scope? Answer: Minimal path.",
+    )
+    assert answered_scope.exit_code == 0, answered_scope.stdout
+
+    done = invoke(
+        initialized_workspace,
+        "plan",
+        "status",
+        "plan-0001",
+        "done",
+        "--reason",
+        "Ready for handoff.",
+    )
+    assert done.exit_code != 0
+    assert "tests" in done.stdout
+    assert "rollback" in done.stdout
+    assert "configured required topic(s): tests, rollback" in done.stdout
+    assert "requires 2 resolved required question(s)" in done.stdout
+
+
+def test_done_gate_infers_exact_legacy_answer_for_configured_topic(
+    initialized_workspace: Path, invoke
+) -> None:
+    from planledger.storage import _default_question_for_topic
+    from tests.conftest import configure_prompt_profile
+    from tests.test_plan_status import _fill_required_components
+
+    configure_prompt_profile(
+        initialized_workspace,
+        name="planning_workshop",
+        enabled=True,
+        activation="always",
+        required_question_topics=["scope"],
+    )
+    created = invoke(
+        initialized_workspace,
+        "plan",
+        "create",
+        "--title",
+        "Legacy answer plan",
+        "--request",
+        "Please accept an exact historical answer.",
+    )
+    assert created.exit_code == 0, created.stdout
+    _fill_required_components(initialized_workspace, invoke)
+    legacy_answer = invoke(
+        initialized_workspace,
+        "plan",
+        "component",
+        "set",
+        "open_questions",
+        "--text",
+        f"- [x] REQUIRED: {_default_question_for_topic('scope')} "
+        "Answer: Keep the implementation minimal.",
+    )
+    assert legacy_answer.exit_code == 0, legacy_answer.stdout
+
+    done = invoke(
+        initialized_workspace,
+        "plan",
+        "status",
+        "plan-0001",
+        "done",
+        "--reason",
+        "Ready for handoff.",
+    )
+    assert done.exit_code == 0, done.stdout

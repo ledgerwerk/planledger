@@ -1,6 +1,7 @@
 # ruff: noqa: E501
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,20 @@ from planledger.storage import (
 )
 
 RENDERED_PLAN_SCHEMA = "planledger.rendered_plan.v2"
+
+
+CHECKED_QUESTION_LINE_RE = re.compile(r"(?m)^\s*[-*]\s+\[[xX]\]\s+\S.*$")
+
+
+def _split_open_question_decisions(content: str) -> tuple[str, list[str]]:
+    open_lines: list[str] = []
+    decisions: list[str] = []
+    for line in content.splitlines():
+        if CHECKED_QUESTION_LINE_RE.match(line):
+            decisions.append(line)
+        else:
+            open_lines.append(line)
+    return "\n".join(open_lines).strip(), decisions
 
 
 def _append_component(
@@ -83,11 +98,16 @@ def render_plan_markdown(
         f"# {plan.title}",
         "",
     ]
+    decisions: list[str] = []
     for key in ordered_component_keys(plan.components):
         if key == "request" and not include_request:
             continue
         spec = plan.components[key]
         content = load_component_content(plan, key)
+        if key == "open_questions":
+            content, decisions = _split_open_question_decisions(content)
+            if decisions:
+                lines.extend(["## Decisions", "", *decisions, ""])
         _append_component(
             lines,
             spec,

@@ -15,6 +15,7 @@ from planledger.bundle import (
     apply_structured_workshop_bundle,
     load_bundle,
 )
+from planledger.cli_writes import run_project_mutation, run_workspace_mutation
 from planledger.diagnostics import doctor
 from planledger.errors import PlanledgerError
 from planledger.initialization import initialize_project
@@ -33,6 +34,7 @@ from planledger.render import build_plan, build_workshop
 from planledger.storage import (
     activate_plan,
     activate_workshop,
+    answer_required_question,
     append_component,
     append_workshop_component,
     component_spec,
@@ -78,11 +80,13 @@ PLAN_OVERRIDE_HELP = "Plan id (overrides positional)"
 
 app = typer.Typer(help="Structured versioned planning files")
 plan_app = typer.Typer(help="Plan commands")
+question_app = typer.Typer(help="Plan question commands")
 component_app = typer.Typer(help="Plan component commands")
 workshop_app = typer.Typer(help="Planning workshop commands")
 workshop_component_app = typer.Typer(help="Workshop component commands")
 app.add_typer(plan_app, name="plan")
 plan_app.add_typer(component_app, name="component")
+plan_app.add_typer(question_app, name="question")
 app.add_typer(workshop_app, name="workshop")
 migrate_app = typer.Typer(help="Inspect and apply canonical Planledger migrations")
 app.add_typer(migrate_app, name="migrate")
@@ -274,6 +278,30 @@ def _run_command(
     _emit(app_ctx, command, result, message)
 
 
+def _run_workspace_command(
+    ctx: typer.Context,
+    command: str,
+    fn: Callable[[Workspace], tuple[dict[str, Any], str]],
+) -> None:
+    _run_command(
+        ctx,
+        command,
+        lambda: run_workspace_mutation(_context(ctx), command=command, fn=fn),
+    )
+
+
+def _run_project_command(
+    ctx: typer.Context,
+    command: str,
+    fn: Callable[[], tuple[dict[str, Any], str]],
+) -> None:
+    _run_command(
+        ctx,
+        command,
+        lambda: run_project_mutation(_context(ctx), command=command, fn=fn),
+    )
+
+
 def _require_workspace(ctx: typer.Context) -> Workspace:
     return load_workspace(_context(ctx))
 
@@ -450,102 +478,102 @@ def storage_set(
     target: Literal["manifest", "local"] = "local" if local_override else "manifest"
     if not (project or local_override):
         project = True
-    activated = storage != "external"
 
-    def _has_planledger_records(data_root: Path) -> bool:
-        ignored = {"storage.yaml", ".ledger-project.toml"}
-        return any(
-            path.is_file() and path.name not in ignored for path in data_root.rglob("*")
-        )
+    def run() -> tuple[dict[str, Any], str]:
+        activated = storage != "external"
 
-    try:
-        current_layout = load_planledger_ledger_layout(
-            root_path, validate_storage=False
-        )
-        target_manifest, target_overrides = build_planledger_data_target(
-            current_layout.loaded_project,
-            storage=cast(Any, storage),
-            external_root=root,
-            target=target,
-        )
-        target_layout = resolve_planledger_target_layout(
-            current_layout.loaded_project, target_manifest, target_overrides
-        )
-        current_mount = current_layout.resolved_layout.mounts.get("data")
-        target_mount = target_layout.mounts.get("data")
-        if current_mount is not None and target_mount is not None:
-            source_root = current_mount.path.resolve(strict=False)
-            target_root = target_mount.path.resolve(strict=False)
+        def _has_planledger_records(data_root: Path) -> bool:
+            ignored = {"storage.yaml", ".ledger-project.toml"}
+            return any(
+                path.is_file() and path.name not in ignored
+                for path in data_root.rglob("*")
+            )
+
+        try:
+            current_layout = load_planledger_ledger_layout(
+                root_path, validate_storage=False
+            )
+            target_manifest, target_overrides = build_planledger_data_target(
+                current_layout.loaded_project,
+                storage=cast(Any, storage),
+                external_root=root,
+                target=target,
+            )
+            target_layout = resolve_planledger_target_layout(
+                current_layout.loaded_project, target_manifest, target_overrides
+            )
+            current_mount = current_layout.resolved_layout.mounts.get("data")
+            target_mount = target_layout.mounts.get("data")
+            if current_mount is not None and target_mount is not None:
+                source_root = current_mount.path.resolve(strict=False)
+                target_root = target_mount.path.resolve(strict=False)
+                if (
+                    source_root != target_root
+                    and source_root.is_dir()
+                    and _has_planledger_records(source_root)
+                ):
+                    raise PlanledgerError(
+                        "PLANLEDGER_STORAGE_MIGRATION_REQUIRED",
+                        "Cannot redirect populated Planledger storage with storage set.",
+                        remediation=[
+                            "Run: planledger migrate",
+                            "Run: planledger migrate apply",
+                        ],
+                    )
+        except PlanledgerError as exc:
             if (
-                source_root != target_root
-                and source_root.is_dir()
-                and _has_planledger_records(source_root)
+                exc.code != "PLANLEDGER_LEDGER_SCHEMA_MIGRATION_REQUIRED"
+                and exc.code
+                not in {
+                    "PLANLEDGER_REGISTRATION_MISSING",
+                    "PLANLEDGER_LEDGER_PROJECT_INVALID",
+                    "PLANLEDGER_LEDGER_TOML_INVALID",
+                }
             ):
-                raise PlanledgerError(
-                    "PLANLEDGER_STORAGE_MIGRATION_REQUIRED",
-                    "Cannot redirect populated Planledger storage with storage set.",
-                    remediation=[
-                        "Run: planledger migrate",
-                        "Run: planledger migrate apply",
-                    ],
+                return (
+                    {"ok": False, "error": exc.to_dict()},
+                    f"Storage set failed: {exc.code}",
                 )
-    except PlanledgerError as exc:
-        if exc.code == "PLANLEDGER_LEDGER_SCHEMA_MIGRATION_REQUIRED" or exc.code in {
-            "PLANLEDGER_REGISTRATION_MISSING",
-            "PLANLEDGER_LEDGER_PROJECT_INVALID",
-            "PLANLEDGER_LEDGER_TOML_INVALID",
-        }:
-            pass
-        else:
-            result = {"ok": False, "error": exc.to_dict()}
-            error_code = exc.code
-            _run_command(
-                ctx,
-                "storage.set",
-                lambda: (result, f"Storage set failed: {error_code}"),
-            )
-            return
-    try:
-        if storage == "external":
-            if root is None:
-                raise PlanledgerError(
-                    "PLANLEDGER_STORAGE_TARGET_INVALID",
-                    "External storage requires --root.",
+
+        try:
+            if storage == "external":
+                if root is None:
+                    raise PlanledgerError(
+                        "PLANLEDGER_STORAGE_TARGET_INVALID",
+                        "External storage requires --root.",
+                    )
+                resolved_root = resolve_planledger_external_root(
+                    root,
+                    project_root=root_path,
                 )
-            resolved_root = resolve_planledger_external_root(
-                root,
-                project_root=root_path,
+                if resolved_root.exists() and any(resolved_root.iterdir()):
+                    validate_planledger_external_store(resolved_root, allow_legacy=True)
+                    activated = True
+            set_planledger_data_target(
+                root_path,
+                storage=storage,  # type: ignore[arg-type]
+                external_root=root,
+                target=target,
             )
-            if resolved_root.exists() and any(resolved_root.iterdir()):
-                validate_planledger_external_store(resolved_root, allow_legacy=True)
-                activated = True
-        set_planledger_data_target(
-            root_path,
-            storage=storage,  # type: ignore[arg-type]
-            external_root=root,
-            target=target,
-        )
-    except PlanledgerError as exc:
-        result = {"ok": False, "error": exc.to_dict()}
-        error_code = exc.code
-        _run_command(
-            ctx,
-            "storage.set",
-            lambda: (result, f"Storage set failed: {error_code}"),
-        )
-        return
-    result = {
-        "ok": True,
-        "storage": storage,
-        "target": target,
-        "root": root,
-        "activated": activated,
-        "configuration_updated": True,
-    }
-    if not activated:
-        result["next_command"] = "planledger init --create-external-store"
-    message = f"Planledger storage set: {storage} ({target})."
-    _run_command(ctx, "storage.set", lambda: (result, message))
+        except PlanledgerError as exc:
+            return (
+                {"ok": False, "error": exc.to_dict()},
+                f"Storage set failed: {exc.code}",
+            )
+
+        result: dict[str, Any] = {
+            "ok": True,
+            "storage": storage,
+            "target": target,
+            "root": root,
+            "activated": activated,
+            "configuration_updated": True,
+        }
+        if not activated:
+            result["next_command"] = "planledger init --create-external-store"
+        return result, f"Planledger storage set: {storage} ({target})."
+
+    _run_project_command(ctx, "storage.set", run)
 
 
 @storage_app.command("clear-override")
@@ -553,22 +581,19 @@ def storage_clear_override(ctx: typer.Context) -> None:
     """Clear the local override for Planledger data storage."""
     from planledger.ledgercore_backend import clear_planledger_data_override
 
-    app_ctx = _context(ctx)
-    root_path = workspace_root_from_context(app_ctx)
-    try:
-        clear_planledger_data_override(root_path)
-    except PlanledgerError as exc:
-        result = {"ok": False, "error": exc.to_dict()}
-        error_code = exc.code
-        _run_command(
-            ctx,
-            "storage.clear_override",
-            lambda: (result, f"Clear override failed: {error_code}"),
-        )
-        return
-    result = {"ok": True}
-    message = "Planledger local storage override cleared."
-    _run_command(ctx, "storage.clear_override", lambda: (result, message))
+    root_path = workspace_root_from_context(_context(ctx))
+
+    def run() -> tuple[dict[str, Any], str]:
+        try:
+            clear_planledger_data_override(root_path)
+        except PlanledgerError as exc:
+            return (
+                {"ok": False, "error": exc.to_dict()},
+                f"Clear override failed: {exc.code}",
+            )
+        return {"ok": True}, "Planledger local storage override cleared."
+
+    _run_project_command(ctx, "storage.clear_override", run)
 
 
 @storage_app.command("migration-status")
@@ -1306,8 +1331,7 @@ def plan_create(
         False, "--no-workshop-status-update", help="Do not mark source workshop planned"
     ),
 ) -> None:
-    def run() -> tuple[dict[str, Any], str]:
-        workspace = _require_workspace(ctx)
+    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
         if from_workshop is not None:
             created, workshop = create_plan_from_workshop(
                 workspace,
@@ -1339,7 +1363,7 @@ def plan_create(
         built = build_plan(workspace, created.plan_id)
         return built, _summary_message(built, "Created")
 
-    _run_command(ctx, "plan.create", run)
+    _run_workspace_command(ctx, "plan.create", run)
 
 
 @plan_app.command("list")
@@ -1372,14 +1396,13 @@ def plan_activate(
     ctx: typer.Context,
     plan_id: str = typer.Argument(..., help="Plan id to activate"),
 ) -> None:
-    def run() -> tuple[dict[str, Any], str]:
-        workspace = _require_workspace(ctx)
+    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
         resolved = resolve_plan_id(workspace, positional=plan_id)
         plan = activate_plan(workspace, resolved)
         result = plan_to_dict(plan, ledger_code=workspace.ledger_code)
         return result, f"Activated {resolved} ({plan.title})."
 
-    _run_command(ctx, "plan.activate", run)
+    _run_workspace_command(ctx, "plan.activate", run)
 
 
 @plan_app.command("show")
@@ -1499,15 +1522,30 @@ def plan_status_command(
     plan_opt: str | None = typer.Option(None, "--plan", help=PLAN_OVERRIDE_HELP),
     reason: str = typer.Option(..., "--reason", help="Reason for the status change"),
 ) -> None:
-    def run() -> tuple[dict[str, Any], str]:
-        workspace = _require_workspace(ctx)
+    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
         parsed_plan, parsed_status = _parse_plan_status_args(args, plan_opt=plan_opt)
         resolved = resolve_plan_id(workspace, explicit=parsed_plan, positional=None)
         updated = set_plan_status(workspace, resolved, parsed_status, reason)
         built = build_plan(workspace, updated.plan_id)
         return built, _summary_message(built, "Updated")
 
-    _run_command(ctx, "plan.status", run)
+    _run_workspace_command(ctx, "plan.status", run)
+
+
+@question_app.command("answer")
+def plan_question_answer(
+    ctx: typer.Context,
+    plan: str = typer.Option(..., "--plan", help=PLAN_OVERRIDE_HELP),
+    topic: str = typer.Option(..., "--topic", help="Required-question topic"),
+    answer: str = typer.Option(..., "--answer", help="Answer to persist"),
+) -> None:
+    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
+        resolved = resolve_plan_id(workspace, explicit=plan)
+        updated = answer_required_question(workspace, resolved, topic, answer)
+        built = build_plan(workspace, updated.plan_id)
+        return built, _summary_message(built, "Answered")
+
+    _run_workspace_command(ctx, "plan.question.answer", run)
 
 
 @plan_app.command("cancel")
@@ -1517,14 +1555,13 @@ def plan_cancel(
     plan_opt: str | None = typer.Option(None, "--plan", help=PLAN_OVERRIDE_HELP),
     reason: str = typer.Option(..., "--reason", help="Cancellation reason"),
 ) -> None:
-    def run() -> tuple[dict[str, Any], str]:
-        workspace = _require_workspace(ctx)
+    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
         resolved = resolve_plan_id(workspace, explicit=plan_opt, positional=plan_id)
         updated = set_plan_status(workspace, resolved, "cancelled", reason)
         built = build_plan(workspace, updated.plan_id)
         return built, _summary_message(built, "Cancelled")
 
-    _run_command(ctx, "plan.cancel", run)
+    _run_workspace_command(ctx, "plan.cancel", run)
 
 
 @component_app.command("list")
@@ -1609,8 +1646,7 @@ def plan_component_set(
         help="Override cancelled plan protection",
     ),
 ) -> None:
-    def run() -> tuple[dict[str, Any], str]:
-        workspace = _require_workspace(ctx)
+    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
         resolved = resolve_plan_id(workspace, explicit=plan_opt)
         content = read_input_text(text, file, stdin=stdin)
         updated = set_component(
@@ -1624,7 +1660,7 @@ def plan_component_set(
         built = build_plan(workspace, updated.plan_id)
         return built, _summary_message(built, "Updated")
 
-    _run_command(ctx, "plan.component.set", run)
+    _run_workspace_command(ctx, "plan.component.set", run)
 
 
 @component_app.command("append")
@@ -1650,8 +1686,7 @@ def plan_component_append(
         help="Override cancelled plan protection",
     ),
 ) -> None:
-    def run() -> tuple[dict[str, Any], str]:
-        workspace = _require_workspace(ctx)
+    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
         resolved = resolve_plan_id(workspace, explicit=plan_opt)
         content = read_input_text(text, file, stdin=stdin)
         updated = append_component(
@@ -1665,7 +1700,7 @@ def plan_component_append(
         built = build_plan(workspace, updated.plan_id)
         return built, _summary_message(built, "Updated")
 
-    _run_command(ctx, "plan.component.append", run)
+    _run_workspace_command(ctx, "plan.component.append", run)
 
 
 @plan_app.command("build")
@@ -1691,8 +1726,7 @@ def plan_build(
         help="Include Planledger change history in the rendered handoff",
     ),
 ) -> None:
-    def run() -> tuple[dict[str, Any], str]:
-        workspace = _require_workspace(ctx)
+    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
         resolved = resolve_plan_id(workspace, explicit=plan_opt, positional=plan_id)
         built = build_plan(
             workspace,
@@ -1707,7 +1741,7 @@ def plan_build(
         )
         return built, message
 
-    _run_command(ctx, "plan.build", run)
+    _run_workspace_command(ctx, "plan.build", run)
 
 
 @plan_app.command("export")
@@ -1736,8 +1770,7 @@ def plan_export(
         help="Include Planledger change history in the rendered handoff",
     ),
 ) -> None:
-    def run() -> tuple[dict[str, Any], str]:
-        workspace = _require_workspace(ctx)
+    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
         resolved = resolve_plan_id(workspace, explicit=plan_opt, positional=plan_id)
         output_path = out or Path(f"{resolved}.md")
         if not output_path.is_absolute():
@@ -1752,7 +1785,7 @@ def plan_export(
         )
         return built, f"Exported {resolved} -> {built['output_path']}"
 
-    _run_command(ctx, "plan.export", run)
+    _run_workspace_command(ctx, "plan.export", run)
 
 
 @plan_app.command("validate")
@@ -1825,8 +1858,7 @@ def plan_apply(
     file: Path = typer.Option(..., "--file", help="Structured plan bundle file"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Validate without writing"),
 ) -> None:
-    def run() -> tuple[dict[str, Any], str]:
-        workspace = _require_workspace(ctx)
+    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
         bundle = load_bundle(file)
         result = apply_structured_plan_bundle(workspace, bundle, dry_run=dry_run)
         if dry_run:
@@ -1835,7 +1867,10 @@ def plan_apply(
         assert isinstance(plan, dict)
         return result, _summary_message(plan, "Applied")
 
-    _run_command(ctx, "plan.apply", run)
+    if dry_run:
+        _run_command(ctx, "plan.apply", lambda: run(_require_workspace(ctx)))
+    else:
+        _run_workspace_command(ctx, "plan.apply", run)
 
 
 @app.command("next-action")
@@ -1897,8 +1932,7 @@ def workshop_create(
     request_stdin: bool = typer.Option(False, "--stdin"),
     status: str = typer.Option("new", "--status"),
 ) -> None:
-    def run() -> tuple[dict[str, Any], str]:
-        workspace = _require_workspace(ctx)
+    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
         text = read_input_text(
             request,
             request_file,
@@ -1911,7 +1945,7 @@ def workshop_create(
         built = build_workshop(workspace, created.workshop_id)
         return built, _summary_workshop_message(built, "Created")
 
-    _run_command(ctx, "workshop.create", run)
+    _run_workspace_command(ctx, "workshop.create", run)
 
 
 @workshop_app.command("list")
@@ -1936,13 +1970,12 @@ def workshop_list(
 
 @workshop_app.command("activate")
 def workshop_activate(ctx: typer.Context, workshop_id: str) -> None:
-    def run() -> tuple[dict[str, Any], str]:
-        workspace = _require_workspace(ctx)
+    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
         w = activate_workshop(workspace, workshop_id)
         payload = workshop_to_dict(w, ledger_code=workspace.ledger_code)
         return payload, f"Activated {w.workshop_id}"
 
-    _run_command(ctx, "workshop.activate", run)
+    _run_workspace_command(ctx, "workshop.activate", run)
 
 
 @workshop_app.command("show")
@@ -1967,7 +2000,11 @@ def workshop_show(
         if rendered:
             path = latest_rendered_workshop_path(w)
             if not path.exists():
-                build_workshop(workspace, w.workshop_id)
+                raise PlanledgerError(
+                    "not_found",
+                    f"No rendered artifact exists for {wid}.",
+                    remediation=[f"Run: planledger workshop build --workshop {wid}"],
+                )
             content = path.read_text(encoding="utf-8")
             return {
                 "workshop_id": w.workshop_id,
@@ -1992,14 +2029,13 @@ def workshop_status(
     reason: str = typer.Option(..., "--reason"),
     force: bool = typer.Option(False, "--force"),
 ) -> None:
-    def run() -> tuple[dict[str, Any], str]:
-        workspace = _require_workspace(ctx)
+    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
         wid = resolve_workshop_id(workspace, workshop, positional)
         updated = set_workshop_status(workspace, wid, status, reason, force=force)
         built = build_workshop(workspace, updated.workshop_id)
         return built, _summary_workshop_message(built, "Updated")
 
-    _run_command(ctx, "workshop.status", run)
+    _run_workspace_command(ctx, "workshop.status", run)
 
 
 @workshop_app.command("cancel")
@@ -2009,14 +2045,13 @@ def workshop_cancel(
     workshop: str | None = typer.Option(None, "--workshop"),
     reason: str = typer.Option(..., "--reason"),
 ) -> None:
-    def run() -> tuple[dict[str, Any], str]:
-        workspace = _require_workspace(ctx)
+    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
         wid = resolve_workshop_id(workspace, workshop, positional)
         updated = set_workshop_status(workspace, wid, "cancelled", reason)
         payload = workshop_to_dict(updated, ledger_code=workspace.ledger_code)
         return payload, f"Cancelled {wid}"
 
-    _run_command(ctx, "workshop.cancel", run)
+    _run_workspace_command(ctx, "workshop.cancel", run)
 
 
 @workshop_app.command("validate")
@@ -2049,15 +2084,14 @@ def workshop_build(
     print_output: bool = typer.Option(False, "--print"),
     include_empty: bool = typer.Option(False, "--include-empty"),
 ) -> None:
-    def run() -> tuple[dict[str, Any], str]:
-        workspace = _require_workspace(ctx)
+    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
         wid = resolve_workshop_id(workspace, workshop, positional)
         built = build_workshop(workspace, wid, out=out, include_empty=include_empty)
         return built, built["markdown"] if print_output else _summary_workshop_message(
             built, "Built"
         )
 
-    _run_command(ctx, "workshop.build", run)
+    _run_workspace_command(ctx, "workshop.build", run)
 
 
 @workshop_app.command("export")
@@ -2068,14 +2102,13 @@ def workshop_export(
     out: Path | None = typer.Option(None, "--out"),
     include_empty: bool = typer.Option(False, "--include-empty"),
 ) -> None:
-    def run() -> tuple[dict[str, Any], str]:
-        workspace = _require_workspace(ctx)
+    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
         wid = resolve_workshop_id(workspace, workshop, positional)
         target = out or (workspace.root / f"{wid}.md")
         built = build_workshop(workspace, wid, out=target, include_empty=include_empty)
         return built, f"Exported {wid} -> {target}"
 
-    _run_command(ctx, "workshop.export", run)
+    _run_workspace_command(ctx, "workshop.export", run)
 
 
 @workshop_app.command("versions")
@@ -2160,8 +2193,7 @@ def workshop_component_set(
     reason: str | None = typer.Option(None, "--reason"),
     force: bool = typer.Option(False, "--force"),
 ) -> None:
-    def run() -> tuple[dict[str, Any], str]:
-        workspace = _require_workspace(ctx)
+    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
         wid = resolve_workshop_id(workspace, workshop)
         content = read_input_text(text, file, stdin=stdin)
         updated = set_workshop_component(
@@ -2170,7 +2202,7 @@ def workshop_component_set(
         built = build_workshop(workspace, updated.workshop_id)
         return built, _summary_workshop_message(built, "Updated")
 
-    _run_command(ctx, "workshop.component.set", run)
+    _run_workspace_command(ctx, "workshop.component.set", run)
 
 
 @workshop_component_app.command("append")
@@ -2184,8 +2216,7 @@ def workshop_component_append(
     reason: str | None = typer.Option(None, "--reason"),
     force: bool = typer.Option(False, "--force"),
 ) -> None:
-    def run() -> tuple[dict[str, Any], str]:
-        workspace = _require_workspace(ctx)
+    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
         wid = resolve_workshop_id(workspace, workshop)
         content = read_input_text(text, file, stdin=stdin)
         updated = append_workshop_component(
@@ -2194,7 +2225,7 @@ def workshop_component_append(
         built = build_workshop(workspace, updated.workshop_id)
         return built, _summary_workshop_message(built, "Updated")
 
-    _run_command(ctx, "workshop.component.append", run)
+    _run_workspace_command(ctx, "workshop.component.append", run)
 
 
 @workshop_app.command("apply")
@@ -2203,10 +2234,12 @@ def workshop_apply(
     file: Path = typer.Option(..., "--file"),
     dry_run: bool = typer.Option(False, "--dry-run"),
 ) -> None:
-    def run() -> tuple[dict[str, Any], str]:
-        workspace = _require_workspace(ctx)
+    def run(workspace: Workspace) -> tuple[dict[str, Any], str]:
         bundle = load_bundle(file)
         result = apply_structured_workshop_bundle(workspace, bundle, dry_run=dry_run)
         return result, json.dumps(result, indent=2, default=str)
 
-    _run_command(ctx, "workshop.apply", run)
+    if dry_run:
+        _run_command(ctx, "workshop.apply", lambda: run(_require_workspace(ctx)))
+    else:
+        _run_workspace_command(ctx, "workshop.apply", run)

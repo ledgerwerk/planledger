@@ -68,13 +68,40 @@ planledger init
 # Create a new independent plan. The new plan becomes active.
 planledger plan create --title "Review storage migration" --request-file planning/review-request.md
 
-# Populate components on the active plan (inspect repository files first)
-planledger plan component set context --file context.md
-planledger plan component set approach --file approach.md
-planledger plan component set todo_items --file todos.md
-planledger plan component set target_files --file target_files.md
-planledger plan component set validation --file validation.md
-planledger plan component set risks --file risks.md
+# Populate required components in one batch after repository inspection
+cat <<'YAML' | planledger plan apply --file -
+schema: planledger.structured_plan.v1
+operation: update
+plan_id: plan-0001
+reason: Populate repository-backed implementation components.
+components:
+  summary: |
+    Implement the requested change with a clear, reviewable handoff.
+  context: |
+    Record repository findings and cite the source files inspected.
+  approach: |
+    Follow existing project patterns and keep the change within the accepted scope.
+  todo_items: |
+    ### TODO-001: Implement the requested change
+
+    **Target files**
+
+    - `planledger/storage.py`
+
+    **Acceptance criteria**
+
+    - [ ] The requested behavior is implemented.
+
+    **Validation**
+
+    - `python -m pytest -q`
+  target_files: |
+    - `planledger/storage.py`
+  validation: |
+    - `python -m pytest -q`
+  risks: |
+    - Risk: scope creep. Mitigation: keep the implementation within the accepted plan.
+YAML
 
 # Override the active plan when needed
 planledger plan show --plan plan-0001
@@ -314,18 +341,15 @@ planledger info --no-components       # drop per-component fill-state
 
 ## Structured bundle workflow
 
-Agents can create or update plans through `planledger.structured_plan.v1` bundles.
-Use `plan apply --file - --dry-run` before large multi-component updates or when
-the JSON is hand-written. For small targeted updates, direct `plan apply --file -`
-is acceptable and does not require a temporary file:
+Agents can create or update plans through `planledger.structured_plan.v1` bundles in JSON or safe YAML. Update bundles require a non-empty `reason`. Prefer one batch update for initial component population, and use `--dry-run` to check a hand-written bundle before applying it.
 
 ```bash
 cat <<'JSON' | planledger plan apply --file - --dry-run
-{ "schema": "planledger.structured_plan.v1", "operation": "update", "plan_id": "plan-0001", "components": { "summary": "..." } }
+{"schema": "planledger.structured_plan.v1", "operation": "update", "plan_id": "plan-0001", "reason": "Refine the executive summary.", "components": {"summary": "The review found a safe migration path."}}
 JSON
 
 cat <<'JSON' | planledger plan apply --file -
-{ "schema": "planledger.structured_plan.v1", "operation": "update", "plan_id": "plan-0001", "components": { "summary": "..." } }
+{"schema": "planledger.structured_plan.v1", "operation": "update", "plan_id": "plan-0001", "reason": "Refine the executive summary.", "components": {"summary": "The review found a safe migration path."}}
 JSON
 ```
 
@@ -340,7 +364,7 @@ Repository evidence...
 MD
 
 cat <<'JSON' | planledger plan apply --file -
-{ "schema": "planledger.structured_plan.v1", ... }
+{"schema": "planledger.structured_plan.v1", "operation": "update", "plan_id": "plan-0001", "reason": "Record an evidence-backed summary.", "components": {"summary": "The review found a safe migration path."}}
 JSON
 ```
 
